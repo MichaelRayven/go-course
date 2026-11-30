@@ -152,8 +152,7 @@ func New(ctx context.Context, cfg config.Config) (*Container, error) {
 	}, nil
 }
 
-// newPool creates the pgx pool with query tracing, and checks that the
-// database answers.
+// newPool creates the pgx pool with query tracing, and checks that the database answers.
 func newPool(ctx context.Context, cfg config.DatabaseConfig, tel *telemetry.Telemetry) (*pgxpool.Pool, error) {
 	poolConfig, err := pgxpool.ParseConfig(cfg.URL)
 	if err != nil {
@@ -188,9 +187,25 @@ func newPool(ctx context.Context, cfg config.DatabaseConfig, tel *telemetry.Tele
 func (c *Container) Close(ctx context.Context) error {
 	var errs []error
 	c.closeOnce.Do(func() {
+		if c.Scanner != nil {
+			c.Scanner.Stop()
+			if c.Logger != nil {
+				c.Logger.Info("positions scanner stopped")
+			}
+		}
+		if c.PositionsPool != nil {
+			if err := c.PositionsPool.Stop(ctx); err != nil {
+				if c.Logger != nil {
+					c.Logger.Error("positions worker pool drain failed", "error", err)
+				}
+				errs = append(errs, fmt.Errorf("stop positions worker pool: %w", err))
+			} else if c.Logger != nil {
+				c.Logger.Info("positions worker pool stopped")
+			}
+		}
 		if c.PushGateway != nil {
 			if err := c.PushGateway.Close(); err != nil {
-				errs = append(errs, err)
+				errs = append(errs, fmt.Errorf("close push gateway: %w", err))
 			}
 		}
 		if err := ClosePool(ctx, c.pool); err != nil {
@@ -198,7 +213,7 @@ func (c *Container) Close(ctx context.Context) error {
 		}
 		if c.telemetry != nil {
 			if err := c.telemetry.Shutdown(ctx); err != nil {
-				errs = append(errs, err)
+				errs = append(errs, fmt.Errorf("shutdown telemetry: %w", err))
 			}
 		}
 	})

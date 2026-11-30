@@ -35,19 +35,9 @@ func run() error {
 	if err != nil {
 		return fmt.Errorf("build container: %w", err)
 	}
-	defer func() {
-		// Clean up on early abort/error if shutdown was not run
-		closeCtx, cancelClose := context.WithTimeout(context.Background(), cfg.ShutdownTimeout)
-		defer cancelClose()
-		if err := c.Close(closeCtx); err != nil {
-			c.Logger.Warn("close dependencies", "error", err)
-		}
-	}()
 
-	// Start background positions worker pool and scanner.
-	// Pool uses Background so it can drain queued tasks during ShutdownTimeout after appCtx is cancelled.
 	c.PositionsPool.Start(context.Background())
-	c.Scanner.Start(appCtx)
+	c.Scanner.Start(context.Background())
 
 	serverErrors := make(chan error, 1)
 	go func() {
@@ -57,10 +47,19 @@ func run() error {
 
 	select {
 	case err := <-serverErrors:
+		var runErr error
 		if !errors.Is(err, http.ErrServerClosed) {
-			return fmt.Errorf("serve HTTP: %w", err)
+			runErr = fmt.Errorf("serve HTTP: %w", err)
 		}
-		return nil
+
+		closeCtx, cancelClose := context.WithTimeout(context.Background(), cfg.ShutdownTimeout)
+		defer cancelClose()
+
+		if err := c.Close(closeCtx); err != nil {
+			c.Logger.Warn("close dependencies", "error", err)
+		}
+		return runErr
+
 	case <-appCtx.Done():
 		c.Logger.Info("initiating graceful shutdown")
 		shutdownCtx, cancelShutdown := context.WithTimeout(context.Background(), cfg.ShutdownTimeout)
@@ -71,15 +70,6 @@ func run() error {
 			_ = c.Server.Close()
 		} else {
 			c.Logger.Info("HTTP server stopped")
-		}
-
-		c.Scanner.Stop()
-		c.Logger.Info("positions scanner stopped")
-
-		if err := c.PositionsPool.Stop(shutdownCtx); err != nil {
-			c.Logger.Error("positions worker pool drain failed", "error", err)
-		} else {
-			c.Logger.Info("positions worker pool stopped")
 		}
 
 		if err := c.Close(shutdownCtx); err != nil {
