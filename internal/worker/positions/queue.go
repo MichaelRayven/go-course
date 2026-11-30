@@ -38,14 +38,13 @@ type inFlightEntry struct {
 }
 
 type Queue struct {
-	mu              sync.Mutex
-	ch              chan Job
-	nextVersion     uint64
-	inFlight        map[uuid.UUID]inFlightEntry
-	closed          bool
-	staleChecks     metric.Int64Counter
-	queueSize       metric.Int64UpDownCounter
-	requestsCounter metric.Int64Counter
+	mu          sync.Mutex
+	ch          chan Job
+	nextVersion uint64
+	inFlight    map[uuid.UUID]inFlightEntry
+	closed      bool
+	staleChecks metric.Int64Counter
+	queueSize   metric.Int64UpDownCounter
 }
 
 func NewQueue(capacity int, mp metric.MeterProvider) (*Queue, error) {
@@ -77,21 +76,11 @@ func NewQueue(capacity int, mp metric.MeterProvider) (*Queue, error) {
 		return nil, fmt.Errorf("create queue size counter: %w", err)
 	}
 
-	requestsCounter, err := meter.Int64Counter(
-		"tripgo.position_requests",
-		metric.WithUnit("1"),
-		metric.WithDescription("Number of location push requests."),
-	)
-	if err != nil {
-		return nil, fmt.Errorf("create position_requests counter: %w", err)
-	}
-
 	return &Queue{
-		ch:              make(chan Job, capacity),
-		inFlight:        make(map[uuid.UUID]inFlightEntry),
-		staleChecks:     staleChecks,
-		queueSize:       queueSize,
-		requestsCounter: requestsCounter,
+		ch:          make(chan Job, capacity),
+		inFlight:    make(map[uuid.UUID]inFlightEntry),
+		staleChecks: staleChecks,
+		queueSize:   queueSize,
 	}, nil
 }
 
@@ -101,7 +90,6 @@ func (q *Queue) Enqueue(ctx context.Context, job Job) EnqueueResult {
 
 	if q.closed {
 		q.staleChecks.Add(ctx, 1, metric.WithAttributes(attribute.String("result", string(EnqueueResultDropped))))
-		q.requestsCounter.Add(ctx, 1, metric.WithAttributes(attribute.String("result", string(EnqueueResultDropped))))
 		return EnqueueResultDropped
 	}
 
@@ -121,7 +109,6 @@ func (q *Queue) Enqueue(ctx context.Context, job Job) EnqueueResult {
 		return EnqueueResultQueued
 	default:
 		q.staleChecks.Add(ctx, 1, metric.WithAttributes(attribute.String("result", string(EnqueueResultDropped))))
-		q.requestsCounter.Add(ctx, 1, metric.WithAttributes(attribute.String("result", string(EnqueueResultDropped))))
 		return EnqueueResultDropped
 	}
 }

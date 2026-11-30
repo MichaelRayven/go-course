@@ -82,16 +82,16 @@ func (m *MockstaleTripRepository) EXPECT() *MockstaleTripRepositoryMockRecorder 
 }
 
 // FetchStaleTrips mocks base method.
-func (m *MockstaleTripRepository) FetchStaleTrips(ctx context.Context, staleThreshold time.Time, limit int) ([]trip.StaleTrip, error) {
+func (m *MockstaleTripRepository) FetchStaleTrips(ctx context.Context, staleAfter time.Duration, limit int) ([]trip.StaleTrip, error) {
 	m.ctrl.T.Helper()
-	ret := m.ctrl.Call(m, "FetchStaleTrips", ctx, staleThreshold, limit)
+	ret := m.ctrl.Call(m, "FetchStaleTrips", ctx, staleAfter, limit)
 	ret0, _ := ret[0].([]trip.StaleTrip)
 	ret1, _ := ret[1].(error)
 	return ret0, ret1
 }
 
 // FetchStaleTrips indicates an expected call of FetchStaleTrips.
-func (mr *MockstaleTripRepositoryMockRecorder) FetchStaleTrips(ctx, staleThreshold, limit any) *gomock.Call {
+func (mr *MockstaleTripRepositoryMockRecorder) FetchStaleTrips(ctx, staleAfter, limit any) *gomock.Call {
 	mr.mock.ctrl.T.Helper()
-	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "FetchStaleTrips", reflect.TypeOf((*MockstaleTripRepository)(nil).FetchStaleTrips), ctx, staleThreshold, limit)
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "FetchStaleTrips", reflect.TypeOf((*MockstaleTripRepository)(nil).FetchStaleTrips), ctx, staleAfter, limit)
 }

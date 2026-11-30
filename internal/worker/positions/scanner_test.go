@@ -49,7 +49,7 @@ func TestScannerEnqueuesStaleTrips(t *testing.T) {
 	trip2 := triprepo.StaleTrip{ID: uuid.New(), DriverID: uuid.New(), LastSeen: time.Now().Add(-3 * time.Minute)}
 
 	mockRepo.EXPECT().
-		FetchStaleTrips(gomock.Any(), gomock.Any(), 0).
+		FetchStaleTrips(gomock.Any(), 60*time.Second, 0).
 		Return([]triprepo.StaleTrip{trip1, trip2}, nil).
 		Times(1)
 
@@ -78,7 +78,7 @@ func TestScannerEnqueuesStaleTrips(t *testing.T) {
 	}
 
 	ctx := context.Background()
-	scanner.ScanTick(ctx, fixedNow)
+	scanner.ScanTick(ctx)
 
 	if q.Len() != 2 {
 		t.Fatalf("queue len = %d, want 2", q.Len())
@@ -101,7 +101,7 @@ func TestScannerHandlesRepoError(t *testing.T) {
 	mockRepo := NewMockstaleTripRepository(ctrl)
 
 	mockRepo.EXPECT().
-		FetchStaleTrips(gomock.Any(), gomock.Any(), 0).
+		FetchStaleTrips(gomock.Any(), 60*time.Second, 0).
 		Return(nil, errors.New("db connection failure")).
 		Times(1)
 
@@ -117,7 +117,7 @@ func TestScannerHandlesRepoError(t *testing.T) {
 	}
 
 	// ScanTick should not panic and should handle error cleanly
-	scanner.ScanTick(context.Background(), time.Now())
+	scanner.ScanTick(context.Background())
 
 	if q.Len() != 0 {
 		t.Errorf("queue len = %d, want 0", q.Len())
@@ -130,10 +130,14 @@ func TestScannerStartStopWithTicker(t *testing.T) {
 	ctrl := gomock.NewController(t)
 	mockRepo := NewMockstaleTripRepository(ctrl)
 
+	called := make(chan struct{}, 1)
 	mockRepo.EXPECT().
-		FetchStaleTrips(gomock.Any(), gomock.Any(), 0).
-		Return([]triprepo.StaleTrip{}, nil).
-		AnyTimes()
+		FetchStaleTrips(gomock.Any(), 60*time.Second, 0).
+		DoAndReturn(func(_ context.Context, _ time.Duration, _ int) ([]triprepo.StaleTrip, error) {
+			called <- struct{}{}
+			return []triprepo.StaleTrip{}, nil
+		}).
+		Times(1)
 
 	q, err := positions.NewQueue(10, nil)
 	if err != nil {
@@ -154,8 +158,11 @@ func TestScannerStartStopWithTicker(t *testing.T) {
 	// Trigger tick via fake ticker
 	ticker.Tick(time.Now())
 
-	// Give a moment for tick to be handled
-	time.Sleep(10 * time.Millisecond)
+	select {
+	case <-called:
+	case <-time.After(time.Second):
+		t.Fatal("scanner did not process tick")
+	}
 
 	scanner.Stop()
 }

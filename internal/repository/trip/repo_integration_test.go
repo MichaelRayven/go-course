@@ -413,8 +413,7 @@ func TestFetchStaleTrips(t *testing.T) {
 		t.Fatalf("repo Finish: %v", err)
 	}
 
-	threshold := time.Now().UTC().Add(-1 * time.Minute)
-	staleList, err := repo.FetchStaleTrips(ctx, threshold, 100)
+	staleList, err := repo.FetchStaleTrips(ctx, time.Minute, 0)
 	if err != nil {
 		t.Fatalf("FetchStaleTrips: %v", err)
 	}

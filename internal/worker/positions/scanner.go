@@ -122,34 +122,32 @@ func (s *Scanner) run(ctx context.Context) {
 		select {
 		case <-ctx.Done():
 			return
-		case t, ok := <-s.ticker.Chan():
+		case _, ok := <-s.ticker.Chan():
 			if !ok {
 				return
 			}
-			s.ScanTick(ctx, t)
+			s.ScanTick(ctx)
 		}
 	}
 }
 
 // ScanTick executes a single scan cycle.
-func (s *Scanner) ScanTick(ctx context.Context, tickTime time.Time) {
+func (s *Scanner) ScanTick(ctx context.Context) {
 	if !s.inProgress.CompareAndSwap(false, true) {
 		s.logger.WarnContext(ctx, "scanner tick skipped: previous tick still in progress")
 		return
 	}
 	defer s.inProgress.Store(false)
 
-	threshold := tickTime.Add(-s.staleAfter)
-
 	ctx, span := s.tracer.Start(ctx, "positions.scanner.tick",
 		trace.WithSpanKind(trace.SpanKindInternal),
 		trace.WithAttributes(
-			attribute.String("threshold", threshold.Format(time.RFC3339)),
+			attribute.String("stale_after", s.staleAfter.String()),
 		),
 	)
 	defer span.End()
 
-	trips, err := s.repo.FetchStaleTrips(ctx, threshold, 0)
+	trips, err := s.repo.FetchStaleTrips(ctx, s.staleAfter, 0)
 	if err != nil {
 		s.logger.ErrorContext(ctx, "failed to fetch stale trips", "error", err)
 		span.RecordError(err)

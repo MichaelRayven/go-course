@@ -16,5 +16,5 @@ type pushGateway interface {
 }
 
 type staleTripRepository interface {
-	FetchStaleTrips(ctx context.Context, staleThreshold time.Time, limit int) ([]triprepo.StaleTrip, error)
+	FetchStaleTrips(ctx context.Context, staleAfter time.Duration, limit int) ([]triprepo.StaleTrip, error)
 }
