@@ -29,12 +29,19 @@ type Job struct {
 	TripID      uuid.UUID
 	DriverID    uuid.UUID
 	ScanSpanCtx trace.SpanContext
+	version     uint64
+}
+
+type inFlightEntry struct {
+	version uint64
+	cancel  context.CancelFunc
 }
 
 type Queue struct {
 	mu              sync.Mutex
 	ch              chan Job
-	inFlight        map[uuid.UUID]context.CancelFunc
+	nextVersion     uint64
+	inFlight        map[uuid.UUID]inFlightEntry
 	closed          bool
 	staleChecks     metric.Int64Counter
 	queueSize       metric.Int64UpDownCounter
@@ -81,7 +88,7 @@ func NewQueue(capacity int, mp metric.MeterProvider) (*Queue, error) {
 
 	return &Queue{
 		ch:              make(chan Job, capacity),
-		inFlight:        make(map[uuid.UUID]context.CancelFunc),
+		inFlight:        make(map[uuid.UUID]inFlightEntry),
 		staleChecks:     staleChecks,
 		queueSize:       queueSize,
 		requestsCounter: requestsCounter,
@@ -103,9 +110,12 @@ func (q *Queue) Enqueue(ctx context.Context, job Job) EnqueueResult {
 		return EnqueueResultDuplicate
 	}
 
+	q.nextVersion++
+	job.version = q.nextVersion
+
 	select {
 	case q.ch <- job:
-		q.inFlight[job.TripID] = nil
+		q.inFlight[job.TripID] = inFlightEntry{version: job.version}
 		q.queueSize.Add(ctx, 1)
 		q.staleChecks.Add(ctx, 1, metric.WithAttributes(attribute.String("result", string(EnqueueResultQueued))))
 		return EnqueueResultQueued
@@ -119,36 +129,37 @@ func (q *Queue) Enqueue(ctx context.Context, job Job) EnqueueResult {
 // Cancel removes tripID from inFlight registry and cancels any running request when a fresh coordinate arrives.
 func (q *Queue) Cancel(tripID uuid.UUID) {
 	q.mu.Lock()
-	cancel, exists := q.inFlight[tripID]
+	entry, exists := q.inFlight[tripID]
 	if exists {
 		delete(q.inFlight, tripID)
 	}
 	q.mu.Unlock()
-
-	if cancel != nil {
-		cancel()
+	if entry.cancel != nil {
+		entry.cancel()
 	}
 }
 
 // StartJob checks if tripID is still in-flight and registers its cancellation callback.
-// Returns true if valid, false if it was cancelled while in queue.
-func (q *Queue) StartJob(tripID uuid.UUID, cancel context.CancelFunc) bool {
+func (q *Queue) StartJob(tripID uuid.UUID, version uint64, cancel context.CancelFunc) bool {
 	q.mu.Lock()
 	defer q.mu.Unlock()
-
-	if _, exists := q.inFlight[tripID]; !exists {
+	entry, exists := q.inFlight[tripID]
+	if !exists || entry.version != version {
 		return false
 	}
-	q.inFlight[tripID] = cancel
+	entry.cancel = cancel
+	q.inFlight[tripID] = entry
 	return true
 }
 
 // FinishJob removes tripID from inFlight registry after processing completes.
-func (q *Queue) FinishJob(tripID uuid.UUID) {
+func (q *Queue) FinishJob(tripID uuid.UUID, version uint64) {
 	q.mu.Lock()
 	defer q.mu.Unlock()
-
-	delete(q.inFlight, tripID)
+	entry, exists := q.inFlight[tripID]
+	if exists && entry.version == version {
+		delete(q.inFlight, tripID)
+	}
 }
 
 // DecSize decrements the queue size metric when a job is picked by a worker.

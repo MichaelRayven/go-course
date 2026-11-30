@@ -166,14 +166,14 @@ func (p *Pool) processJob(ctx context.Context, job Job) {
 	reqCtx, cancel := context.WithTimeout(jobCtx, p.pushTimeout)
 	defer cancel()
 
-	if !p.queue.StartJob(job.TripID, cancel) {
+	if !p.queue.StartJob(job.TripID, job.version, cancel) {
 		if p.requestsCounter != nil {
 			p.requestsCounter.Add(jobCtx, 1, metric.WithAttributes(attribute.String("result", "cancelled")))
 		}
 		p.logger.InfoContext(jobCtx, "stale trip push cancelled due to new position", "trip_id", job.TripID)
 		return
 	}
-	defer p.queue.FinishJob(job.TripID)
+	defer p.queue.FinishJob(job.TripID, job.version)
 
 	// 3. Dispatch to Push Service with timeout
 	if err := p.pushGateway.SendPositionRequest(reqCtx, job.DriverID, job.TripID); err != nil {

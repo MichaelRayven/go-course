@@ -449,3 +449,126 @@ func TestPoolStopCancelsSlowRequestOnTimeout(t *testing.T) {
 		t.Fatalf("expected context.DeadlineExceeded, got %v", err)
 	}
 }
+
+func TestPoolStaleFinishDoesNotRemoveNewerJob(t *testing.T) {
+	t.Parallel()
+
+	ctrl := gomock.NewController(t)
+	mockGateway := NewMockpushGateway(ctrl)
+
+	q, err := positions.NewQueue(10, nil)
+	if err != nil {
+		t.Fatalf("NewQueue: %v", err)
+	}
+
+	pool, err := positions.NewPool(2, 5*time.Second, q, mockGateway, nil, nil, slog.Default())
+	if err != nil {
+		t.Fatalf("NewPool: %v", err)
+	}
+
+	tripID := uuid.New()
+	driverID := uuid.New()
+
+	firstStarted := make(chan struct{})
+	firstCancelled := make(chan struct{})
+	releaseFirst := make(chan struct{})
+
+	secondStarted := make(chan struct{})
+	releaseSecond := make(chan struct{})
+
+	gomock.InOrder(
+		mockGateway.EXPECT().
+			SendPositionRequest(gomock.Any(), driverID, tripID).
+			DoAndReturn(func(ctx context.Context, _, _ uuid.UUID) error {
+				close(firstStarted)
+				<-ctx.Done()
+				close(firstCancelled)
+				<-releaseFirst
+				return ctx.Err()
+			}),
+		mockGateway.EXPECT().
+			SendPositionRequest(gomock.Any(), driverID, tripID).
+			DoAndReturn(func(ctx context.Context, _, _ uuid.UUID) error {
+				close(secondStarted)
+				<-releaseSecond
+				return nil
+			}),
+	)
+
+	ctx := context.Background()
+	pool.Start(ctx)
+
+	if res := q.Enqueue(ctx, positions.Job{TripID: tripID, DriverID: driverID}); res != positions.EnqueueResultQueued {
+		t.Fatalf("enqueue v1 = %v, want queued", res)
+	}
+	<-firstStarted
+
+	q.Cancel(tripID)
+	<-firstCancelled
+
+	if res := q.Enqueue(ctx, positions.Job{TripID: tripID, DriverID: driverID}); res != positions.EnqueueResultQueued {
+		t.Fatalf("enqueue v2 = %v, want queued", res)
+	}
+	<-secondStarted
+
+	close(releaseFirst)
+
+	if res := q.Enqueue(ctx, positions.Job{TripID: tripID, DriverID: driverID}); res != positions.EnqueueResultDuplicate {
+		t.Fatalf("enqueue v3 while v2 is active = %v, want duplicate", res)
+	}
+
+	close(releaseSecond)
+
+	stopCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	defer cancel()
+	if err := pool.Stop(stopCtx); err != nil {
+		t.Fatalf("pool.Stop: %v", err)
+	}
+	if q.InFlightCount() != 0 {
+		t.Errorf("in-flight count = %d, want 0", q.InFlightCount())
+	}
+}
+
+func TestPoolCancelledQueuedJobDoesNotStealNewerVersion(t *testing.T) {
+	t.Parallel()
+
+	ctrl := gomock.NewController(t)
+	mockGateway := NewMockpushGateway(ctrl)
+	mockGateway.EXPECT().
+		SendPositionRequest(gomock.Any(), gomock.Any(), gomock.Any()).
+		Return(nil).
+		Times(1)
+
+	q, err := positions.NewQueue(10, nil)
+	if err != nil {
+		t.Fatalf("NewQueue: %v", err)
+	}
+
+	pool, err := positions.NewPool(1, 500*time.Millisecond, q, mockGateway, nil, nil, slog.Default())
+	if err != nil {
+		t.Fatalf("NewPool: %v", err)
+	}
+
+	tripID := uuid.New()
+	driverID := uuid.New()
+	ctx := context.Background()
+
+	if res := q.Enqueue(ctx, positions.Job{TripID: tripID, DriverID: driverID}); res != positions.EnqueueResultQueued {
+		t.Fatalf("enqueue v1 = %v, want queued", res)
+	}
+	q.Cancel(tripID)
+	if res := q.Enqueue(ctx, positions.Job{TripID: tripID, DriverID: driverID}); res != positions.EnqueueResultQueued {
+		t.Fatalf("enqueue v2 = %v, want queued", res)
+	}
+
+	pool.Start(ctx)
+
+	stopCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	defer cancel()
+	if err := pool.Stop(stopCtx); err != nil {
+		t.Fatalf("pool.Stop: %v", err)
+	}
+	if q.InFlightCount() != 0 {
+		t.Errorf("in-flight count = %d, want 0", q.InFlightCount())
+	}
+}
