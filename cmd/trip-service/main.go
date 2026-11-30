@@ -11,11 +11,7 @@ import (
 	"syscall"
 
 	"github.com/MichaelRayven/go-course/internal/config"
-	"github.com/MichaelRayven/go-course/internal/db"
-	handler "github.com/MichaelRayven/go-course/internal/handler"
-	"github.com/MichaelRayven/go-course/internal/repository"
-	"github.com/MichaelRayven/go-course/internal/service"
-	"github.com/jackc/pgx/v5/pgxpool"
+	"github.com/MichaelRayven/go-course/internal/container"
 )
 
 func main() {
@@ -32,102 +28,51 @@ func run() error {
 		return fmt.Errorf("load config: %w", err)
 	}
 
-	logger := newLogger(cfg.LogLevel)
-
 	appCtx, stop := signal.NotifyContext(context.Background(), syscall.SIGTERM, syscall.SIGINT)
 	defer stop()
 
-	poolConfig, err := pgxpool.ParseConfig(cfg.Database.URL)
+	c, err := container.New(appCtx, cfg)
 	if err != nil {
-		return fmt.Errorf("parse PostgreSQL pool config: %w", err)
+		return fmt.Errorf("build container: %w", err)
 	}
-	poolConfig.MaxConns = cfg.Database.MaxConns
-	poolConfig.MinConns = cfg.Database.MinConns
-	poolConfig.MaxConnLifetime = cfg.Database.MaxConnLifetime
-	poolConfig.ConnConfig.ConnectTimeout = cfg.Database.ConnectTimeout
-
-	pool, err := pgxpool.NewWithConfig(appCtx, poolConfig)
-	if err != nil {
-		return fmt.Errorf("create PostgreSQL pool: %w", err)
-	}
-
-	pingCtx, cancelPing := context.WithTimeout(appCtx, cfg.Database.QueryTimeout)
-	err = pool.Ping(pingCtx)
-	cancelPing()
-	if err != nil {
-		pool.Close()
-		return fmt.Errorf("ping PostgreSQL: %w", err)
-	}
-
-	transactionManager := db.NewTransactionManager(pool, cfg.Database.QueryTimeout)
-	tripRepository := repository.NewTripRepository(pool, cfg.Database.QueryTimeout)
-	tripService := service.NewTripService(tripRepository, transactionManager)
-
-	httpHandler := handler.NewHTTPHandler(pool, tripService, cfg.Database.QueryTimeout, logger)
-	server := &http.Server{
-		Addr:              cfg.HTTP.Addr,
-		Handler:           httpHandler.Routes(),
-		ReadTimeout:       cfg.HTTP.ReadTimeout,
-		ReadHeaderTimeout: cfg.HTTP.ReadHeaderTimeout,
-		WriteTimeout:      cfg.HTTP.WriteTimeout,
-		IdleTimeout:       cfg.HTTP.IdleTimeout,
-	}
-
 	serverErrors := make(chan error, 1)
 	go func() {
-		logger.Info("HTTP server is listening", "address", cfg.HTTP.Addr)
-		serverErrors <- server.ListenAndServe()
+		c.Logger.Info("HTTP server is listening", "address", cfg.HTTP.Addr)
+		serverErrors <- c.Server.ListenAndServe()
 	}()
+
+	var runErr error
 
 	select {
 	case err := <-serverErrors:
-		pool.Close()
 		if !errors.Is(err, http.ErrServerClosed) {
-			return fmt.Errorf("serve HTTP: %w", err)
+			runErr = fmt.Errorf("serve HTTP: %w", err)
 		}
-		return nil
+
+		shutdownCtx, cancelShutdown := context.WithTimeout(context.Background(), cfg.ShutdownTimeout)
+		defer cancelShutdown()
+
+		if err := c.Close(shutdownCtx); err != nil {
+			c.Logger.Warn("close dependencies", "error", err)
+		}
+		return runErr
+
 	case <-appCtx.Done():
 		shutdownCtx, cancelShutdown := context.WithTimeout(context.Background(), cfg.ShutdownTimeout)
 		defer cancelShutdown()
 
-		if err := shutdown(shutdownCtx, server, pool); err != nil {
-			return err
+		if err := c.Server.Shutdown(shutdownCtx); err != nil {
+			c.Logger.Error("graceful shutdown timed out, forcing close", "error", err)
+			_ = c.Server.Close()
+			runErr = fmt.Errorf("shutdown HTTP server: %w", err)
+		} else {
+			c.Logger.Info("HTTP server stopped")
 		}
-		logger.Info("service stopped")
-		return nil
-	}
-}
 
-func shutdown(ctx context.Context, server *http.Server, pool *pgxpool.Pool) error {
-	done := make(chan error, 1)
-	go func() {
-		err := server.Shutdown(ctx)
-		pool.Close()
-		done <- err
-	}()
-
-	select {
-	case err := <-done:
-		if err != nil {
-			return fmt.Errorf("shutdown HTTP server: %w", err)
+		if err := c.Close(shutdownCtx); err != nil {
+			c.Logger.Warn("close dependencies", "error", err)
+			runErr = errors.Join(runErr, fmt.Errorf("close dependencies: %w", err))
 		}
-		return nil
-	case <-ctx.Done():
-		return fmt.Errorf("shutdown timeout exceeded: %w", ctx.Err())
+		return runErr
 	}
-}
-
-func newLogger(levelName string) *slog.Logger {
-	level := slog.LevelInfo
-	switch levelName {
-	case "debug":
-		level = slog.LevelDebug
-	case "warn":
-		level = slog.LevelWarn
-	case "error":
-		level = slog.LevelError
-	}
-
-	handler := slog.NewJSONHandler(os.Stdout, &slog.HandlerOptions{Level: level})
-	return slog.New(handler).With("service", "trip-service")
 }

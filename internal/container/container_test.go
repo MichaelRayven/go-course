@@ -1,8 +1,7 @@
-package main
+package container
 
 import (
 	"context"
-	"net/http"
 	"os"
 	"testing"
 	"time"
@@ -10,8 +9,8 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
-// TEST_DATABASE_URL=postgres://... go test -v ./cmd/trip-service -run Shutdown
-func TestShutdown(t *testing.T) {
+// TEST_DATABASE_URL=postgres://... go test -v ./internal/container -run TestClose
+func TestClose(t *testing.T) {
 	dbURL := os.Getenv("TEST_DATABASE_URL")
 	if dbURL == "" {
 		t.Skip("TEST_DATABASE_URL is not set")
@@ -33,6 +32,7 @@ func TestShutdown(t *testing.T) {
 				t.Fatal(err)
 			}
 			if err := pool.Ping(context.Background()); err != nil {
+				pool.Close()
 				t.Fatal(err)
 			}
 
@@ -45,18 +45,20 @@ func TestShutdown(t *testing.T) {
 				time.Sleep(10 * time.Millisecond)
 			}
 
+			c := &Container{pool: pool}
+
 			ctx, cancel := context.WithTimeout(context.Background(), tt.budget)
 			defer cancel()
 
 			start := time.Now()
-			err = shutdown(ctx, &http.Server{}, pool)
+			err = c.Close(ctx)
 			elapsed := time.Since(start)
 
 			if (err != nil) != tt.wantErr {
 				t.Fatalf("err = %v, wantErr %v", err, tt.wantErr)
 			}
 			if elapsed > tt.budget+100*time.Millisecond {
-				t.Fatalf("shutdown took %v, budget %v", elapsed, tt.budget)
+				t.Fatalf("close took %v, budget %v", elapsed, tt.budget)
 			}
 		})
 	}
