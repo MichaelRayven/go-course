@@ -1,9 +1,11 @@
 package positions_test
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"log/slog"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -570,5 +572,78 @@ func TestPoolCancelledQueuedJobDoesNotStealNewerVersion(t *testing.T) {
 	}
 	if q.InFlightCount() != 0 {
 		t.Errorf("in-flight count = %d, want 0", q.InFlightCount())
+	}
+}
+
+func TestPoolRecoversFromPanic(t *testing.T) {
+	t.Parallel()
+
+	ctrl := gomock.NewController(t)
+	mockGateway := NewMockpushGateway(ctrl)
+
+	trip1 := uuid.New()
+	driver1 := uuid.New()
+	trip2 := uuid.New()
+	driver2 := uuid.New()
+
+	var secondProcessed atomic.Bool
+
+	gomock.InOrder(
+		mockGateway.EXPECT().
+			SendPositionRequest(gomock.Any(), driver1, trip1).
+			DoAndReturn(func(_ context.Context, _, _ uuid.UUID) error {
+				panic("boom in push gateway")
+			}),
+		mockGateway.EXPECT().
+			SendPositionRequest(gomock.Any(), driver2, trip2).
+			DoAndReturn(func(_ context.Context, _, _ uuid.UUID) error {
+				secondProcessed.Store(true)
+				return nil
+			}),
+	)
+
+	var logBuf bytes.Buffer
+	logger := slog.New(slog.NewJSONHandler(&logBuf, nil))
+
+	q, err := positions.NewQueue(10, nil)
+	if err != nil {
+		t.Fatalf("NewQueue: %v", err)
+	}
+
+	// Создаем одного воркера, чтобы проверит что он переживет панику
+	pool, err := positions.NewPool(1, 500*time.Millisecond, q, mockGateway, nil, nil, logger)
+	if err != nil {
+		t.Fatalf("NewPool: %v", err)
+	}
+
+	ctx := context.Background()
+	if res := q.Enqueue(ctx, positions.Job{TripID: trip1, DriverID: driver1}); res != positions.EnqueueResultQueued {
+		t.Fatalf("enqueue trip1 = %v, want queued", res)
+	}
+	if res := q.Enqueue(ctx, positions.Job{TripID: trip2, DriverID: driver2}); res != positions.EnqueueResultQueued {
+		t.Fatalf("enqueue trip2 = %v, want queued", res)
+	}
+
+	pool.Start(ctx)
+
+	stopCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	defer cancel()
+	if err := pool.Stop(stopCtx); err != nil {
+		t.Fatalf("pool.Stop: %v", err)
+	}
+
+	if !secondProcessed.Load() {
+		t.Error("second job was not processed after panic on the first job")
+	}
+	if q.InFlightCount() != 0 {
+		t.Errorf("in-flight count = %d, want 0", q.InFlightCount())
+	}
+
+	logs := logBuf.String()
+	if !strings.Contains(logs, "worker panic recovered") || !strings.Contains(logs, "boom in push gateway") {
+		t.Errorf("expected panic log entry, got: %s", logs)
+	}
+	if !strings.Contains(logs, `"stack"`) || !strings.Contains(logs, "goroutine") {
+		t.Errorf("expected stack trace in panic log, got: %s", logs)
 	}
 }

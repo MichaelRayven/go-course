@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"log/slog"
+	"runtime/debug"
 	"sync"
 	"time"
 
@@ -161,6 +162,27 @@ func (p *Pool) processJob(ctx context.Context, job Job) {
 
 	jobCtx, span := p.tracer.Start(ctx, "positions.worker.process", spanOpts...)
 	defer span.End()
+
+	defer func() {
+		rec := recover()
+		if rec == nil {
+			return
+		}
+
+		p.queue.FinishJob(job.TripID, job.version)
+		panicErr := fmt.Errorf("panic recovered: %v", rec)
+		p.logger.ErrorContext(jobCtx, "worker panic recovered",
+			"trip_id", job.TripID,
+			"driver_id", job.DriverID,
+			"panic", rec,
+			"stack", string(debug.Stack()),
+		)
+		if p.requestsCounter != nil {
+			p.requestsCounter.Add(jobCtx, 1, metric.WithAttributes(attribute.String("result", "error")))
+		}
+		span.RecordError(panicErr)
+		span.SetStatus(codes.Error, panicErr.Error())
+	}()
 
 	// 2. Check if job was cancelled while waiting in queue and register in-flight cancel
 	reqCtx, cancel := context.WithTimeout(jobCtx, p.pushTimeout)
