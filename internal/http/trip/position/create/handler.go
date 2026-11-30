@@ -34,7 +34,13 @@ func (h *Handler) CreateTripPosition(w http.ResponseWriter, r *http.Request, tri
 		return
 	}
 
-	pos, err := h.uc.Execute(r.Context(), req.toInput(tripID))
+	input, err := req.toInput(tripID)
+	if err != nil {
+		respond.Error(w, r, h.logger, err)
+		return
+	}
+
+	pos, err := h.uc.Execute(r.Context(), input)
 	if err != nil {
 		respond.Error(w, r, h.logger, err)
 		return

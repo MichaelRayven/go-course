@@ -31,6 +31,12 @@ func NewPosition(tripID uuid.UUID, coords Coordinates, recordedAt time.Time, cre
 			Reason: "must be between -180 and 180 degrees",
 		}
 	}
+	if recordedAt.IsZero() {
+		return nil, &ValidationError{
+			Field:  "RecordedAt",
+			Reason: reasonEmpty,
+		}
+	}
 	// Точка не может быть в будущем более чем на 1 минуту относительно текущего времени
 	if recordedAt.After(createdAt.Add(1 * time.Minute)) {
 		return nil, &ValidationError{

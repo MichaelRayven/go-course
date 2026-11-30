@@ -77,6 +77,14 @@ func TestNewPosition(t *testing.T) {
 			errField:   "Coordinates.Longitude",
 		},
 		{
+			name:       "zero recorded at",
+			tripID:     validTripID,
+			coords:     trip.Coordinates{Latitude: 59.9350, Longitude: 30.3350},
+			recordedAt: time.Time{},
+			wantErr:    true,
+			errField:   "RecordedAt",
+		},
+		{
 			name:       "recorded at more than 1 minute in future",
 			tripID:     validTripID,
 			coords:     trip.Coordinates{Latitude: 59.9350, Longitude: 30.3350},
