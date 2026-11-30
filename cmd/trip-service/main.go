@@ -35,37 +35,44 @@ func run() error {
 	if err != nil {
 		return fmt.Errorf("build container: %w", err)
 	}
-	defer func() {
-		// Runs after the server has stopped: release the pool and flush telemetry.
-		closeCtx, cancelClose := context.WithTimeout(context.Background(), cfg.ShutdownTimeout)
-		defer cancelClose()
-		if err := c.Close(closeCtx); err != nil {
-			c.Logger.Warn("close dependencies", "error", err)
-		}
-	}()
-
 	serverErrors := make(chan error, 1)
 	go func() {
 		c.Logger.Info("HTTP server is listening", "address", cfg.HTTP.Addr)
 		serverErrors <- c.Server.ListenAndServe()
 	}()
 
+	var runErr error
+
 	select {
 	case err := <-serverErrors:
 		if !errors.Is(err, http.ErrServerClosed) {
-			return fmt.Errorf("serve HTTP: %w", err)
+			runErr = fmt.Errorf("serve HTTP: %w", err)
 		}
-		return nil
+
+		shutdownCtx, cancelShutdown := context.WithTimeout(context.Background(), cfg.ShutdownTimeout)
+		defer cancelShutdown()
+
+		if err := c.Close(shutdownCtx); err != nil {
+			c.Logger.Warn("close dependencies", "error", err)
+		}
+		return runErr
+
 	case <-appCtx.Done():
 		shutdownCtx, cancelShutdown := context.WithTimeout(context.Background(), cfg.ShutdownTimeout)
 		defer cancelShutdown()
 
 		if err := c.Server.Shutdown(shutdownCtx); err != nil {
 			c.Logger.Error("graceful shutdown timed out, forcing close", "error", err)
-			c.Server.Close()
-			return fmt.Errorf("shutdown HTTP server: %w", err)
+			_ = c.Server.Close()
+			runErr = fmt.Errorf("shutdown HTTP server: %w", err)
+		} else {
+			c.Logger.Info("HTTP server stopped")
 		}
-		c.Logger.Info("HTTP server stopped")
-		return nil
+
+		if err := c.Close(shutdownCtx); err != nil {
+			c.Logger.Warn("close dependencies", "error", err)
+			runErr = errors.Join(runErr, fmt.Errorf("close dependencies: %w", err))
+		}
+		return runErr
 	}
 }

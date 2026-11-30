@@ -124,8 +124,31 @@ func newPool(ctx context.Context, cfg config.DatabaseConfig, tel *telemetry.Tele
 }
 
 func (c *Container) Close(ctx context.Context) error {
-	c.pool.Close()
-	return c.telemetry.Shutdown(ctx)
+	var telErr error
+	if c.telemetry != nil {
+		telErr = c.telemetry.Shutdown(ctx)
+	}
+	poolErr := poolShutdown(ctx, c.pool)
+	return errors.Join(poolErr, telErr)
+}
+
+func poolShutdown(ctx context.Context, pool *pgxpool.Pool) error {
+	if pool == nil {
+		return nil
+	}
+
+	done := make(chan struct{})
+	go func() {
+		pool.Close()
+		close(done)
+	}()
+
+	select {
+	case <-done:
+		return nil
+	case <-ctx.Done():
+		return fmt.Errorf("shutdown timeout exceeded: %w", ctx.Err())
+	}
 }
 
 func closeAll(ctx context.Context, err error, pool *pgxpool.Pool, tel *telemetry.Telemetry) error {
