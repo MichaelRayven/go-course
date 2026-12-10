@@ -12,10 +12,19 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5/pgxpool"
+	"google.golang.org/grpc"
 
 	"github.com/MichaelRayven/go-course/internal/config"
+	"github.com/MichaelRayven/go-course/internal/consumer/tripcommands"
 	"github.com/MichaelRayven/go-course/internal/gateway/events"
 	"github.com/MichaelRayven/go-course/internal/gateway/push"
+	grpcserver "github.com/MichaelRayven/go-course/internal/grpc/server"
+	tripgrpc "github.com/MichaelRayven/go-course/internal/grpc/trip"
+	creategrpc "github.com/MichaelRayven/go-course/internal/grpc/trip/create"
+	finishgrpc "github.com/MichaelRayven/go-course/internal/grpc/trip/finish"
+	getgrpc "github.com/MichaelRayven/go-course/internal/grpc/trip/get"
+	createposgrpc "github.com/MichaelRayven/go-course/internal/grpc/trip/position/create"
+	listposgrpc "github.com/MichaelRayven/go-course/internal/grpc/trip/position/list"
 	"github.com/MichaelRayven/go-course/internal/http/health"
 	"github.com/MichaelRayven/go-course/internal/http/router"
 	createhttp "github.com/MichaelRayven/go-course/internal/http/trip/create"
@@ -27,6 +36,7 @@ import (
 	"github.com/MichaelRayven/go-course/internal/infra/postgres"
 	"github.com/MichaelRayven/go-course/internal/infra/postgres/transaction"
 	"github.com/MichaelRayven/go-course/internal/infra/telemetry"
+	commandrepo "github.com/MichaelRayven/go-course/internal/repository/command"
 	triprepo "github.com/MichaelRayven/go-course/internal/repository/trip"
 	createuc "github.com/MichaelRayven/go-course/internal/usecase/trip/create"
 	finishuc "github.com/MichaelRayven/go-course/internal/usecase/trip/finish"
@@ -42,16 +52,18 @@ type pushGateway interface {
 }
 
 type Container struct {
-	Server        *http.Server
-	Logger        *slog.Logger
-	Scanner       *positions.Scanner
-	PositionsPool *positions.Pool
-	Queue         *positions.Queue
-	PushGateway   pushGateway
-	KafkaProducer *kafka.Producer
-	pool          *pgxpool.Pool
-	telemetry     *telemetry.Telemetry
-	closeOnce     sync.Once
+	Server           *http.Server
+	GRPCServer       *grpc.Server
+	Logger           *slog.Logger
+	Scanner          *positions.Scanner
+	PositionsPool    *positions.Pool
+	Queue            *positions.Queue
+	PushGateway      pushGateway
+	KafkaProducer    *kafka.Producer
+	CommandsConsumer *tripcommands.Consumer
+	pool             *pgxpool.Pool
+	telemetry        *telemetry.Telemetry
+	closeOnce        sync.Once
 }
 
 func New(ctx context.Context, cfg config.Config) (*Container, error) {
@@ -138,20 +150,70 @@ func New(ctx context.Context, cfg config.Config) (*Container, error) {
 		return nil, closeAll(ctx, fmt.Errorf("create event publisher: %w", err), pool, tel)
 	}
 
+	createTripUC := createuc.New(tripRepository, transactionManager, tripsCreated, logger, now)
+	getTripUC := getuc.New(tripRepository)
+	finishTripUC := finishuc.New(tripRepository, transactionManager, tripsCompleted, eventPublisher, logger, now)
+	createPositionUC := createposuc.New(tripRepository, transactionManager, queue, positionsSaved, logger, now)
+	listPositionsUC := listposuc.New(tripRepository)
+
 	handler, err := router.New(router.Handlers{
-		Create:         createhttp.New(createuc.New(tripRepository, transactionManager, tripsCreated, logger, now), logger),
-		Get:            gethttp.New(getuc.New(tripRepository), logger),
-		Finish:         finishhttp.New(finishuc.New(tripRepository, transactionManager, tripsCompleted, eventPublisher, logger, now), logger),
+		Create:         createhttp.New(createTripUC, logger),
+		Get:            gethttp.New(getTripUC, logger),
+		Finish:         finishhttp.New(finishTripUC, logger),
 		Health:         health.New(pool, cfg.Database.QueryTimeout),
-		CreatePosition: createposhttp.New(createposuc.New(tripRepository, transactionManager, queue, positionsSaved, logger, now), logger),
-		ListPositions:  listposhttp.New(listposuc.New(tripRepository), logger),
+		CreatePosition: createposhttp.New(createPositionUC, logger),
+		ListPositions:  listposhttp.New(listPositionsUC, logger),
 	}, router.Observability{
 		TracerProvider: tel.TracerProvider,
 		MeterProvider:  tel.MeterProvider,
 		Propagator:     tel.Propagator,
 	}, logger)
 	if err != nil {
+		kafkaProducer.Close()
 		return nil, closeAll(ctx, fmt.Errorf("build router: %w", err), pool, tel)
+	}
+
+	grpcSrv, err := grpcserver.New(
+		tripgrpc.NewServer(tripgrpc.Handlers{
+			Create:         creategrpc.New(createTripUC),
+			Get:            getgrpc.New(getTripUC),
+			Finish:         finishgrpc.New(finishTripUC),
+			CreatePosition: createposgrpc.New(createPositionUC),
+			ListPositions:  listposgrpc.New(listPositionsUC),
+		}),
+		grpcserver.Observability{
+			TracerProvider: tel.TracerProvider,
+			MeterProvider:  tel.MeterProvider,
+			Propagator:     tel.Propagator,
+		},
+		logger,
+	)
+	if err != nil {
+		kafkaProducer.Close()
+		return nil, closeAll(ctx, fmt.Errorf("build gRPC server: %w", err), pool, tel)
+	}
+
+	commandRepo := commandrepo.New(pool, cfg.Database.QueryTimeout)
+	commandProcessor := tripcommands.NewProcessor(createTripUC, commandRepo, transactionManager, now)
+	commandsConsumer, err := tripcommands.New(
+		tripcommands.Config{
+			Brokers:       cfg.Broker.Brokers,
+			Topic:         cfg.Broker.CommandsTopic,
+			DLQTopic:      cfg.Broker.CommandsDLQTopic,
+			Group:         cfg.Broker.ConsumerGroup,
+			CommitTimeout: cfg.Broker.PublishTimeout,
+		},
+		commandProcessor,
+		kafkaProducer,
+		tel.TracerProvider,
+		tel.MeterProvider,
+		tel.Propagator,
+		logger,
+		now,
+	)
+	if err != nil {
+		kafkaProducer.Close()
+		return nil, closeAll(ctx, fmt.Errorf("create trip commands consumer: %w", err), pool, tel)
 	}
 
 	server := &http.Server{
@@ -164,15 +226,17 @@ func New(ctx context.Context, cfg config.Config) (*Container, error) {
 	}
 
 	return &Container{
-		Server:        server,
-		Logger:        logger,
-		Scanner:       scanner,
-		PositionsPool: positionsPool,
-		Queue:         queue,
-		PushGateway:   pushGateway,
-		KafkaProducer: kafkaProducer,
-		pool:          pool,
-		telemetry:     tel,
+		Server:           server,
+		GRPCServer:       grpcSrv,
+		Logger:           logger,
+		Scanner:          scanner,
+		PositionsPool:    positionsPool,
+		Queue:            queue,
+		PushGateway:      pushGateway,
+		KafkaProducer:    kafkaProducer,
+		CommandsConsumer: commandsConsumer,
+		pool:             pool,
+		telemetry:        tel,
 	}, nil
 }
 
@@ -211,6 +275,14 @@ func newPool(ctx context.Context, cfg config.DatabaseConfig, tel *telemetry.Tele
 func (c *Container) Close(ctx context.Context) error {
 	var errs []error
 	c.closeOnce.Do(func() {
+		if c.CommandsConsumer != nil {
+			if err := c.CommandsConsumer.Stop(ctx); err != nil {
+				if c.Logger != nil {
+					c.Logger.Error("trip commands consumer stop failed", "error", err)
+				}
+				errs = append(errs, err)
+			}
+		}
 		if c.Scanner != nil {
 			c.Scanner.Stop()
 			if c.Logger != nil {
