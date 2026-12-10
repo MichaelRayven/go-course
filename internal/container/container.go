@@ -10,6 +10,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/MichaelRayven/go-course/internal/config"
@@ -33,13 +34,18 @@ import (
 	positions "github.com/MichaelRayven/go-course/internal/worker/positions"
 )
 
+type pushGateway interface {
+	SendPositionRequest(ctx context.Context, recipientID, tripID uuid.UUID) error
+	Close() error
+}
+
 type Container struct {
 	Server        *http.Server
 	Logger        *slog.Logger
 	Scanner       *positions.Scanner
 	PositionsPool *positions.Pool
 	Queue         *positions.Queue
-	PushGateway   *push.Gateway
+	PushGateway   pushGateway
 	pool          *pgxpool.Pool
 	telemetry     *telemetry.Telemetry
 	closeOnce     sync.Once
@@ -75,10 +81,7 @@ func New(ctx context.Context, cfg config.Config) (*Container, error) {
 		return nil, closeAll(ctx, err, pool, tel)
 	}
 
-	pushHTTPClient := &http.Client{
-		Timeout: cfg.Push.RequestTimeout,
-	}
-	pushGateway, err := push.New(pushHTTPClient, cfg.Push.URL, tel.TracerProvider, tel.MeterProvider, tel.Propagator)
+	pushGateway, err := newPushGateway(cfg.Push, tel, logger)
 	if err != nil {
 		return nil, closeAll(ctx, fmt.Errorf("create push gateway: %w", err), pool, tel)
 	}
@@ -235,6 +238,18 @@ func ClosePool(ctx context.Context, pool *pgxpool.Pool) error {
 		return nil
 	case <-ctx.Done():
 		return fmt.Errorf("close database pool: %w", ctx.Err())
+	}
+}
+
+func newPushGateway(cfg config.PushConfig, tel *telemetry.Telemetry, logger *slog.Logger) (pushGateway, error) {
+	switch cfg.Transport {
+	case "http":
+		httpClient := &http.Client{Timeout: cfg.RequestTimeout}
+		return push.New(httpClient, cfg.URL, tel.TracerProvider, tel.MeterProvider, tel.Propagator)
+	case "grpc", "":
+		return push.NewGRPC(cfg.GRPCAddr, cfg.RequestTimeout, tel.TracerProvider, tel.MeterProvider, tel.Propagator, logger)
+	default:
+		return nil, fmt.Errorf("unsupported push transport: %q", cfg.Transport)
 	}
 }
 
