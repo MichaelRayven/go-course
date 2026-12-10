@@ -14,6 +14,7 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/MichaelRayven/go-course/internal/config"
+	"github.com/MichaelRayven/go-course/internal/gateway/events"
 	"github.com/MichaelRayven/go-course/internal/gateway/push"
 	"github.com/MichaelRayven/go-course/internal/http/health"
 	"github.com/MichaelRayven/go-course/internal/http/router"
@@ -22,6 +23,7 @@ import (
 	gethttp "github.com/MichaelRayven/go-course/internal/http/trip/get"
 	createposhttp "github.com/MichaelRayven/go-course/internal/http/trip/position/create"
 	listposhttp "github.com/MichaelRayven/go-course/internal/http/trip/position/list"
+	"github.com/MichaelRayven/go-course/internal/infra/kafka"
 	"github.com/MichaelRayven/go-course/internal/infra/postgres"
 	"github.com/MichaelRayven/go-course/internal/infra/postgres/transaction"
 	"github.com/MichaelRayven/go-course/internal/infra/telemetry"
@@ -46,6 +48,7 @@ type Container struct {
 	PositionsPool *positions.Pool
 	Queue         *positions.Queue
 	PushGateway   pushGateway
+	KafkaProducer *kafka.Producer
 	pool          *pgxpool.Pool
 	telemetry     *telemetry.Telemetry
 	closeOnce     sync.Once
@@ -118,10 +121,27 @@ func New(ctx context.Context, cfg config.Config) (*Container, error) {
 		return nil, closeAll(ctx, fmt.Errorf("create positions scanner: %w", err), pool, tel)
 	}
 
+	kafkaProducer, err := kafka.NewProducer(
+		cfg.Broker.Brokers,
+		cfg.Broker.PublishTimeout,
+		tel.TracerProvider,
+		tel.MeterProvider,
+		tel.Propagator,
+	)
+	if err != nil {
+		return nil, closeAll(ctx, fmt.Errorf("create kafka producer: %w", err), pool, tel)
+	}
+
+	eventPublisher, err := events.NewPublisher(kafkaProducer, cfg.Broker.EventsTopic, tel.MeterProvider, now)
+	if err != nil {
+		kafkaProducer.Close()
+		return nil, closeAll(ctx, fmt.Errorf("create event publisher: %w", err), pool, tel)
+	}
+
 	handler, err := router.New(router.Handlers{
 		Create:         createhttp.New(createuc.New(tripRepository, transactionManager, tripsCreated, logger, now), logger),
 		Get:            gethttp.New(getuc.New(tripRepository), logger),
-		Finish:         finishhttp.New(finishuc.New(tripRepository, transactionManager, tripsCompleted, logger, now), logger),
+		Finish:         finishhttp.New(finishuc.New(tripRepository, transactionManager, tripsCompleted, eventPublisher, logger, now), logger),
 		Health:         health.New(pool, cfg.Database.QueryTimeout),
 		CreatePosition: createposhttp.New(createposuc.New(tripRepository, transactionManager, queue, positionsSaved, logger, now), logger),
 		ListPositions:  listposhttp.New(listposuc.New(tripRepository), logger),
@@ -150,6 +170,7 @@ func New(ctx context.Context, cfg config.Config) (*Container, error) {
 		PositionsPool: positionsPool,
 		Queue:         queue,
 		PushGateway:   pushGateway,
+		KafkaProducer: kafkaProducer,
 		pool:          pool,
 		telemetry:     tel,
 	}, nil
@@ -205,6 +226,9 @@ func (c *Container) Close(ctx context.Context) error {
 			} else if c.Logger != nil {
 				c.Logger.Info("positions worker pool stopped")
 			}
+		}
+		if c.KafkaProducer != nil {
+			c.KafkaProducer.Close()
 		}
 		if c.PushGateway != nil {
 			if err := c.PushGateway.Close(); err != nil {
