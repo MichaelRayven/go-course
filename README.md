@@ -70,6 +70,16 @@ make test-integration  # тесты репозитория на PostgreSQL из 
 | `OTEL_EXPORTER_OTLP_PROTOCOL` | только `http/protobuf` |
 | `OTEL_RESOURCE_ATTRIBUTES` | `service.namespace`, `deployment.environment` |
 | `OTEL_TRACES_SAMPLER` | сэмплер трейсов, например `parentbased_always_on` |
+| `GRPC_ADDR` | адрес gRPC-сервера (`:9091`) |
+| `PUSH_TRANSPORT` | транспорт Push Service: `grpc` (по умолчанию) или `http` |
+| `PUSH_GRPC_ADDR` | адрес gRPC Push Service (генерируется `tripgoctl`) |
+| `PUSH_REQUEST_TIMEOUT` | таймаут вызова Push Service (`1s`) |
+| `BROKER_BROKERS` | список адресов брокера Kafka/Redpanda через запятую |
+| `BROKER_PUBLISH_TIMEOUT` | таймаут синхронной публикации в брокер (`5s` по умолчанию) |
+| `TRIP_EVENTS_TOPIC` | топик исходящих событий (`trip.events.v1`) |
+| `TRIP_COMMANDS_TOPIC` | топик входящих команд (`trip.commands.v1`) |
+| `TRIP_COMMANDS_DLQ_TOPIC` | топик DLQ (`trip.commands.v1.dlq`) |
+| `CONSUMER_GROUP` | имя consumer-группы (`trip-service`) |
 
 ### Архитектура
 
@@ -220,6 +230,79 @@ go test -tags=integration -race ./internal/repository/trip/...
 ```
 
 Утечки горутин в `internal/worker/positions` проверяются через `goleak.VerifyTestMain`.
+
+## gRPC, события и сквозная трассировка (Lab 4)
+
+### gRPC API (`tripgo.trip.v1.TripService`)
+
+gRPC-сервер поднимается параллельно с HTTP на `GRPC_ADDR` (по умолчанию `:9091`) и вызывает те же экземпляры usecase — бизнес-логика и доступ к БД не дублируются. Включены `grpc_health_v1` и server reflection (для `grpcurl`). При остановке сервиса оба сервера завершаются параллельно в общем graceful shutdown (`http.Server.Shutdown` и `grpc.Server.GracefulStop` с фолбэком на `Stop` по `SHUTDOWN_TIMEOUT`).
+
+**Методы:**
+- `CreateTrip(CreateTripRequest) returns (Trip)`
+- `GetTrip(GetTripRequest) returns (Trip)`
+- `FinishTrip(FinishTripRequest) returns (Trip)`
+- `AddPosition(AddPositionRequest) returns (Position)`
+- `ListPositions(ListPositionsRequest) returns (ListPositionsResponse)`
+
+**Маппинг доменных ошибок (`internal/grpc/domainerror`):**
+
+| Доменная ошибка | gRPC-код | HTTP (для сравнения) |
+|---|---|---|
+| `*trip.ValidationError` | `INVALID_ARGUMENT` | `400` |
+| `trip.ErrTripNotFound` | `NOT_FOUND` | `404` |
+| `trip.ErrTripCompleted` | `FAILED_PRECONDITION` | `409` |
+| `trip.ErrDriverBusy` | `ALREADY_EXISTS` | `409` |
+| прочее (`ErrFinishBeforeStart`, ошибки БД) | `INTERNAL` | `500` |
+
+**Interceptor'ы и трассировка:** `otelgrpc.NewServerHandler` (W3C TraceContext) → `Logging` → `Metrics` (`rpc.server.duration`) → `Recover`.
+
+**Генерация proto:** `make generate` использует `protoc` (должен быть установлен в системе) и плагины `protoc-gen-go`, `protoc-gen-go-grpc` из `go.mod` (`tool`).
+
+### Перевод Push Service на gRPC
+
+Гейтвей Push Service переведён на gRPC (`internal/gateway/push/grpc_gateway.go`): один переиспользуемый `*grpc.ClientConn` создаётся при старте, каждый вызов ограничен `PUSH_REQUEST_TIMEOUT`, коды `UNAVAILABLE`, `DEADLINE_EXCEEDED`, `RESOURCE_EXHAUSTED` различаются в логах (`Warn`) и метрике `rpc.client.duration`. HTTP-реализация оставлена и выбирается через `PUSH_TRANSPORT=http` (по умолчанию `grpc`). Интерфейс `pushGateway` не менялся — usecase и воркеры не затрагивались.
+
+### Топики Kafka / Redpanda, ключи и заголовки
+
+| Параметр | `trip.events.v1` | `trip.commands.v1` | `trip.commands.v1.dlq` |
+|---|---|---|---|
+| Роль сервиса | Producer | Consumer (`trip-service`) | Producer (DLQ) |
+| Сообщение | `TripCompletedEvent` (JSON) | `CreateTripCommand` (JSON) | исходное тело как есть |
+| Ключ | `trip_id` | `driver_id` | исходный ключ |
+| Заголовки | `event_type`, `event_id`, `content-type: application/json`, `traceparent` | `content-type: application/json`, `traceparent` (опц.) | исходные + `dlq.reason`, `dlq.error`, `dlq.original_topic`, `dlq.original_partition`, `dlq.original_offset`, `dlq.occurred_at` |
+
+- Ключ `driver_id` в `trip.commands.v1` гарантирует, что команды по одному водителю попадают в одну партицию и обрабатываются последовательно.
+- Ключ `trip_id` в `trip.events.v1` сохраняет порядок событий в рамках одной поездки.
+
+### Схема обработки ошибок consumer'а и идемпотентность
+
+```text
+Kafka (trip.commands.v1, DisableAutoCommit)
+  -> Extract W3C TraceContext -> span "consume"
+  -> JSON parse & validate (неизвестные поля игнорируются)
+       ├─ ошибка парсинга/валидации -> publish в DLQ -> commit offset
+       └─ валидно -> TxManager.Do:
+            1. inbox.Exists(command_id) -> если есть: result=duplicate -> commit offset
+            2. create.Usecase.Execute(txCtx, input)
+            3. inbox.MarkProcessed(command_id, trip_id) (ON CONFLICT DO NOTHING)
+            ├─ ok -> result=ok -> commit offset
+            ├─ ErrDriverBusy + command_id уже в inbox (гонка дубля) -> result=duplicate -> commit offset
+            └─ любая другая ошибка (в т.ч. реальный ErrDriverBusy) -> publish в DLQ -> commit offset
+                 (если сам publish в DLQ упал -> оффсет НЕ коммитим)
+```
+
+Партиции обрабатываются параллельно, внутри одной партиции — строго по порядку. Оффсет коммитится вручную только после `ok`, `duplicate` или успешной отправки в DLQ.
+
+### Где может потеряться событие `TripCompletedEvent`
+
+Публикация `TripCompletedEvent` выполняется **после** `COMMIT` транзакции завершения поездки (`finish.Usecase.Execute`). Если брокер недоступен или процесс аварийно завершается в окне между коммитом в PostgreSQL и `ProduceSync` в Kafka, поездка уже переведена в `completed` (клиент получает `200 OK`), а событие **теряется**. Факт потери фиксируется логом уровня `Error` и счётчиком `tripgo.events.published{event_type="trip.completed", result="error"}`. Полностью эта проблема закрывается паттерном **Transactional Outbox** (лабораторная работа 5, вариант A).
+
+### Сквозная трассировка (дополнительное задание 1) и метрики
+
+- Входящие и исходящие gRPC-вызовы пробрасывают `W3C TraceContext` через `otelgrpc` `StatsHandler`.
+- Kafka Producer (`internal/infra/kafka/producer.go`) создаёт спан `publish` с атрибутом `messaging.destination.name` и инжектирует `traceparent` в заголовки сообщения через `kafka.HeaderCarrier`.
+- Kafka Consumer (`internal/consumer/tripcommands/consumer.go`) извлекает контекст из заголовков и продолжает трейс спаном `consume` → транзакция и запросы в PostgreSQL.
+- Метрики: `rpc.server.duration`, `rpc.client.duration`, `messaging.publish.duration`, `tripgo.events.published`, `tripgo.commands.consumed`, `tripgo.consumer.lag`.
 
 ## Содержимое курса
 

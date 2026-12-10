@@ -40,7 +40,7 @@ test:
 	@go tool cover -func=coverage.out | tail -n 1
 
 test-integration:
-	go test -race -count=1 -tags integration ./internal/repository/...
+	go test -race -count=1 -tags integration ./internal/repository/... ./internal/consumer/...
 
 run:
 	go run ./cmd/trip-service $(ARGS)
