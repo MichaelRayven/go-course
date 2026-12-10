@@ -7,16 +7,20 @@ import (
 	"log/slog"
 	"net/http"
 	"os"
+	"sync"
 	"time"
 
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/MichaelRayven/go-course/internal/config"
+	"github.com/MichaelRayven/go-course/internal/gateway/push"
 	"github.com/MichaelRayven/go-course/internal/http/health"
 	"github.com/MichaelRayven/go-course/internal/http/router"
 	createhttp "github.com/MichaelRayven/go-course/internal/http/trip/create"
 	finishhttp "github.com/MichaelRayven/go-course/internal/http/trip/finish"
 	gethttp "github.com/MichaelRayven/go-course/internal/http/trip/get"
+	createposhttp "github.com/MichaelRayven/go-course/internal/http/trip/position/create"
+	listposhttp "github.com/MichaelRayven/go-course/internal/http/trip/position/list"
 	"github.com/MichaelRayven/go-course/internal/infra/postgres"
 	"github.com/MichaelRayven/go-course/internal/infra/postgres/transaction"
 	"github.com/MichaelRayven/go-course/internal/infra/telemetry"
@@ -24,13 +28,21 @@ import (
 	createuc "github.com/MichaelRayven/go-course/internal/usecase/trip/create"
 	finishuc "github.com/MichaelRayven/go-course/internal/usecase/trip/finish"
 	getuc "github.com/MichaelRayven/go-course/internal/usecase/trip/get"
+	createposuc "github.com/MichaelRayven/go-course/internal/usecase/trip/position/create"
+	listposuc "github.com/MichaelRayven/go-course/internal/usecase/trip/position/list"
+	positions "github.com/MichaelRayven/go-course/internal/worker/positions"
 )
 
 type Container struct {
-	Server    *http.Server
-	Logger    *slog.Logger
-	pool      *pgxpool.Pool
-	telemetry *telemetry.Telemetry
+	Server        *http.Server
+	Logger        *slog.Logger
+	Scanner       *positions.Scanner
+	PositionsPool *positions.Pool
+	Queue         *positions.Queue
+	PushGateway   *push.Gateway
+	pool          *pgxpool.Pool
+	telemetry     *telemetry.Telemetry
+	closeOnce     sync.Once
 }
 
 func New(ctx context.Context, cfg config.Config) (*Container, error) {
@@ -58,12 +70,58 @@ func New(ctx context.Context, cfg config.Config) (*Container, error) {
 	if err != nil {
 		return nil, closeAll(ctx, err, pool, tel)
 	}
+	positionsSaved, err := telemetry.NewCounter(tel.MeterProvider, "tripgo.positions.saved", "Positions saved.")
+	if err != nil {
+		return nil, closeAll(ctx, err, pool, tel)
+	}
+
+	pushHTTPClient := &http.Client{
+		Timeout: cfg.Push.RequestTimeout,
+	}
+	pushGateway, err := push.New(pushHTTPClient, cfg.Push.URL, tel.TracerProvider, tel.MeterProvider, tel.Propagator)
+	if err != nil {
+		return nil, closeAll(ctx, fmt.Errorf("create push gateway: %w", err), pool, tel)
+	}
+
+	queue, err := positions.NewQueue(cfg.Positions.QueueSize, tel.MeterProvider)
+	if err != nil {
+		return nil, closeAll(ctx, fmt.Errorf("create positions queue: %w", err), pool, tel)
+	}
+
+	positionsPool, err := positions.NewPool(
+		cfg.Positions.Workers,
+		cfg.Push.RequestTimeout,
+		queue,
+		pushGateway,
+		tel.TracerProvider,
+		tel.MeterProvider,
+		logger,
+	)
+	if err != nil {
+		return nil, closeAll(ctx, fmt.Errorf("create positions pool: %w", err), pool, tel)
+	}
+
+	ticker := positions.NewRealTicker(cfg.Positions.CheckInterval)
+	scanner, err := positions.NewScanner(
+		tripRepository,
+		queue,
+		cfg.Positions.StaleAfter,
+		ticker,
+		tel.TracerProvider,
+		logger,
+		now,
+	)
+	if err != nil {
+		return nil, closeAll(ctx, fmt.Errorf("create positions scanner: %w", err), pool, tel)
+	}
 
 	handler, err := router.New(router.Handlers{
-		Create: createhttp.New(createuc.New(tripRepository, transactionManager, tripsCreated, logger, now), logger),
-		Get:    gethttp.New(getuc.New(tripRepository), logger),
-		Finish: finishhttp.New(finishuc.New(tripRepository, transactionManager, tripsCompleted, logger, now), logger),
-		Health: health.New(pool, cfg.Database.QueryTimeout),
+		Create:         createhttp.New(createuc.New(tripRepository, transactionManager, tripsCreated, logger, now), logger),
+		Get:            gethttp.New(getuc.New(tripRepository), logger),
+		Finish:         finishhttp.New(finishuc.New(tripRepository, transactionManager, tripsCompleted, logger, now), logger),
+		Health:         health.New(pool, cfg.Database.QueryTimeout),
+		CreatePosition: createposhttp.New(createposuc.New(tripRepository, transactionManager, queue, positionsSaved, logger, now), logger),
+		ListPositions:  listposhttp.New(listposuc.New(tripRepository), logger),
 	}, router.Observability{
 		TracerProvider: tel.TracerProvider,
 		MeterProvider:  tel.MeterProvider,
@@ -83,15 +141,18 @@ func New(ctx context.Context, cfg config.Config) (*Container, error) {
 	}
 
 	return &Container{
-		Server:    server,
-		Logger:    logger,
-		pool:      pool,
-		telemetry: tel,
+		Server:        server,
+		Logger:        logger,
+		Scanner:       scanner,
+		PositionsPool: positionsPool,
+		Queue:         queue,
+		PushGateway:   pushGateway,
+		pool:          pool,
+		telemetry:     tel,
 	}, nil
 }
 
-// newPool creates the pgx pool with query tracing, and checks that the
-// database answers.
+// newPool creates the pgx pool with query tracing, and checks that the database answers.
 func newPool(ctx context.Context, cfg config.DatabaseConfig, tel *telemetry.Telemetry) (*pgxpool.Pool, error) {
 	poolConfig, err := pgxpool.ParseConfig(cfg.URL)
 	if err != nil {
@@ -124,30 +185,56 @@ func newPool(ctx context.Context, cfg config.DatabaseConfig, tel *telemetry.Tele
 }
 
 func (c *Container) Close(ctx context.Context) error {
-	var telErr error
-	if c.telemetry != nil {
-		telErr = c.telemetry.Shutdown(ctx)
-	}
-	poolErr := poolShutdown(ctx, c.pool)
-	return errors.Join(poolErr, telErr)
+	var errs []error
+	c.closeOnce.Do(func() {
+		if c.Scanner != nil {
+			c.Scanner.Stop()
+			if c.Logger != nil {
+				c.Logger.Info("positions scanner stopped")
+			}
+		}
+		if c.PositionsPool != nil {
+			if err := c.PositionsPool.Stop(ctx); err != nil {
+				if c.Logger != nil {
+					c.Logger.Error("positions worker pool drain failed", "error", err)
+				}
+				errs = append(errs, fmt.Errorf("stop positions worker pool: %w", err))
+			} else if c.Logger != nil {
+				c.Logger.Info("positions worker pool stopped")
+			}
+		}
+		if c.PushGateway != nil {
+			if err := c.PushGateway.Close(); err != nil {
+				errs = append(errs, fmt.Errorf("close push gateway: %w", err))
+			}
+		}
+		if err := ClosePool(ctx, c.pool); err != nil {
+			errs = append(errs, err)
+		}
+		if c.telemetry != nil {
+			if err := c.telemetry.Shutdown(ctx); err != nil {
+				errs = append(errs, fmt.Errorf("shutdown telemetry: %w", err))
+			}
+		}
+	})
+	return errors.Join(errs...)
 }
 
-func poolShutdown(ctx context.Context, pool *pgxpool.Pool) error {
+// ClosePool closes the PostgreSQL pool within the provided context budget.
+func ClosePool(ctx context.Context, pool *pgxpool.Pool) error {
 	if pool == nil {
 		return nil
 	}
-
-	done := make(chan struct{})
+	poolClosed := make(chan struct{})
 	go func() {
 		pool.Close()
-		close(done)
+		close(poolClosed)
 	}()
-
 	select {
-	case <-done:
+	case <-poolClosed:
 		return nil
 	case <-ctx.Done():
-		return fmt.Errorf("shutdown timeout exceeded: %w", ctx.Err())
+		return fmt.Errorf("close database pool: %w", ctx.Err())
 	}
 }
 

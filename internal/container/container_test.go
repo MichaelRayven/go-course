@@ -1,4 +1,4 @@
-package container
+package container_test
 
 import (
 	"context"
@@ -7,10 +7,12 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5/pgxpool"
+
+	"github.com/MichaelRayven/go-course/internal/container"
 )
 
-// TEST_DATABASE_URL=postgres://... go test -v ./internal/container -run TestClose
-func TestClose(t *testing.T) {
+// TEST_DATABASE_URL=postgres://... go test -v ./internal/container -run TestClosePool
+func TestClosePool(t *testing.T) {
 	dbURL := os.Getenv("TEST_DATABASE_URL")
 	if dbURL == "" {
 		t.Skip("TEST_DATABASE_URL is not set")
@@ -32,11 +34,10 @@ func TestClose(t *testing.T) {
 				t.Fatal(err)
 			}
 			if err := pool.Ping(context.Background()); err != nil {
-				pool.Close()
 				t.Fatal(err)
 			}
 
-			// Медленный запрос держит соединение 1 секунду.
+			// Slow query holds the connection for 1 second.
 			go pool.Exec(context.Background(), "SELECT pg_sleep(1)")
 			for i := 0; pool.Stat().AcquiredConns() == 0; i++ {
 				if i > 100 {
@@ -45,20 +46,18 @@ func TestClose(t *testing.T) {
 				time.Sleep(10 * time.Millisecond)
 			}
 
-			c := &Container{pool: pool}
-
 			ctx, cancel := context.WithTimeout(context.Background(), tt.budget)
 			defer cancel()
 
 			start := time.Now()
-			err = c.Close(ctx)
+			err = container.ClosePool(ctx, pool)
 			elapsed := time.Since(start)
 
 			if (err != nil) != tt.wantErr {
 				t.Fatalf("err = %v, wantErr %v", err, tt.wantErr)
 			}
 			if elapsed > tt.budget+100*time.Millisecond {
-				t.Fatalf("close took %v, budget %v", elapsed, tt.budget)
+				t.Fatalf("close pool took %v, budget %v", elapsed, tt.budget)
 			}
 		})
 	}
