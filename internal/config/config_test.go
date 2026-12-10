@@ -2,6 +2,7 @@ package config_test
 
 import (
 	"maps"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -9,9 +10,17 @@ import (
 	"github.com/MichaelRayven/go-course/internal/config"
 )
 
+const (
+	testServiceName    = "trip-service"
+	testTransportGRPC  = "grpc"
+	testTransportHTTP  = "http"
+	errGreaterThanZero = "must be greater than zero"
+)
+
 func validEnv() map[string]string {
-	return map[string]string{
+	return map[string]string{ //nolint:gosec // test fixture URL
 		"HTTP_ADDR":                   ":8080",
+		"GRPC_ADDR":                   ":9091",
 		"LOG_LEVEL":                   "info",
 		"SHUTDOWN_TIMEOUT":            "10s",
 		"HTTP_READ_TIMEOUT":           "3s",
@@ -24,7 +33,7 @@ func validEnv() map[string]string {
 		"DATABASE_MAX_CONN_LIFETIME":  "30m",
 		"DATABASE_CONNECT_TIMEOUT":    "5s",
 		"DATABASE_QUERY_TIMEOUT":      "3s",
-		"OTEL_SERVICE_NAME":           "trip-service",
+		"OTEL_SERVICE_NAME":           testServiceName,
 		"OTEL_EXPORTER_OTLP_ENDPOINT": "http://localhost:4318",
 		"OTEL_EXPORTER_OTLP_PROTOCOL": "http/protobuf",
 		"OTEL_TRACES_SAMPLER":         "parentbased_always_on",
@@ -32,8 +41,66 @@ func validEnv() map[string]string {
 		"POSITION_STALE_AFTER":        "60s",
 		"POSITION_WORKERS":            "4",
 		"POSITION_QUEUE_SIZE":         "100",
+		"PUSH_TRANSPORT":              testTransportGRPC,
 		"PUSH_HTTP_URL":               "http://localhost:8090",
+		"PUSH_GRPC_ADDR":              "localhost:24905",
 		"PUSH_REQUEST_TIMEOUT":        "1s",
+		"BROKER_BROKERS":              "localhost:19092",
+		"BROKER_PUBLISH_TIMEOUT":      "5s",
+		"TRIP_EVENTS_TOPIC":           "trip.events.v1",
+		"TRIP_COMMANDS_TOPIC":         "trip.commands.v1",
+		"TRIP_COMMANDS_DLQ_TOPIC":     "trip.commands.v1.dlq",
+		"CONSUMER_GROUP":              testServiceName,
+	}
+}
+
+func assertValidConfig(t *testing.T, cfg config.Config) {
+	t.Helper()
+	if cfg.HTTP.Addr != ":8080" {
+		t.Errorf("expected HTTP.Addr :8080, got %s", cfg.HTTP.Addr)
+	}
+	if cfg.GRPC.Addr != ":9091" {
+		t.Errorf("expected GRPC.Addr :9091, got %s", cfg.GRPC.Addr)
+	}
+	if cfg.Positions.CheckInterval != 30*time.Second {
+		t.Errorf("expected CheckInterval 30s, got %v", cfg.Positions.CheckInterval)
+	}
+	if cfg.Positions.StaleAfter != 60*time.Second {
+		t.Errorf("expected StaleAfter 60s, got %v", cfg.Positions.StaleAfter)
+	}
+	if cfg.Positions.Workers != 4 {
+		t.Errorf("expected Workers 4, got %d", cfg.Positions.Workers)
+	}
+	if cfg.Positions.QueueSize != 100 {
+		t.Errorf("expected QueueSize 100, got %d", cfg.Positions.QueueSize)
+	}
+	if cfg.Push.Transport != testTransportGRPC {
+		t.Errorf("expected Push.Transport grpc, got %q", cfg.Push.Transport)
+	}
+	if cfg.Push.GRPCAddr != "localhost:24905" {
+		t.Errorf("expected Push.GRPCAddr localhost:24905, got %s", cfg.Push.GRPCAddr)
+	}
+	if cfg.Push.RequestTimeout != 1*time.Second {
+		t.Errorf("expected Push.RequestTimeout 1s, got %v", cfg.Push.RequestTimeout)
+	}
+	wantBrokers := []string{"localhost:19092"}
+	if !slices.Equal(cfg.Broker.Brokers, wantBrokers) {
+		t.Errorf("expected Broker.Brokers %v, got %v", wantBrokers, cfg.Broker.Brokers)
+	}
+	if cfg.Broker.EventsTopic != "trip.events.v1" {
+		t.Errorf("expected Broker.EventsTopic trip.events.v1, got %s", cfg.Broker.EventsTopic)
+	}
+	if cfg.Broker.CommandsTopic != "trip.commands.v1" {
+		t.Errorf("expected Broker.CommandsTopic trip.commands.v1, got %s", cfg.Broker.CommandsTopic)
+	}
+	if cfg.Broker.CommandsDLQTopic != "trip.commands.v1.dlq" {
+		t.Errorf("expected Broker.CommandsDLQTopic trip.commands.v1.dlq, got %s", cfg.Broker.CommandsDLQTopic)
+	}
+	if cfg.Broker.ConsumerGroup != testServiceName {
+		t.Errorf("expected Broker.ConsumerGroup %s, got %s", testServiceName, cfg.Broker.ConsumerGroup)
+	}
+	if cfg.Broker.PublishTimeout != 5*time.Second {
+		t.Errorf("expected Broker.PublishTimeout 5s, got %v", cfg.Broker.PublishTimeout)
 	}
 }
 
@@ -50,28 +117,38 @@ func TestLoad(t *testing.T) {
 			modifyEnv: func(env map[string]string) {
 				// Используем валидный базовый набор
 			},
+			wantErr:     false,
+			checkConfig: assertValidConfig,
+		},
+		{
+			name: "success with http push transport",
+			modifyEnv: func(env map[string]string) {
+				env["PUSH_TRANSPORT"] = testTransportHTTP
+				delete(env, "PUSH_GRPC_ADDR")
+			},
 			wantErr: false,
 			checkConfig: func(t *testing.T, cfg config.Config) {
-				if cfg.HTTP.Addr != ":8080" {
-					t.Errorf("expected HTTP.Addr :8080, got %s", cfg.HTTP.Addr)
-				}
-				if cfg.Positions.CheckInterval != 30*time.Second {
-					t.Errorf("expected CheckInterval 30s, got %v", cfg.Positions.CheckInterval)
-				}
-				if cfg.Positions.StaleAfter != 60*time.Second {
-					t.Errorf("expected StaleAfter 60s, got %v", cfg.Positions.StaleAfter)
-				}
-				if cfg.Positions.Workers != 4 {
-					t.Errorf("expected Workers 4, got %d", cfg.Positions.Workers)
-				}
-				if cfg.Positions.QueueSize != 100 {
-					t.Errorf("expected QueueSize 100, got %d", cfg.Positions.QueueSize)
+				if cfg.Push.Transport != testTransportHTTP {
+					t.Errorf("expected Push.Transport http, got %q", cfg.Push.Transport)
 				}
 				if cfg.Push.URL != "http://localhost:8090" {
 					t.Errorf("expected Push.URL http://localhost:8090, got %s", cfg.Push.URL)
 				}
-				if cfg.Push.RequestTimeout != 1*time.Second {
-					t.Errorf("expected Push.RequestTimeout 1s, got %v", cfg.Push.RequestTimeout)
+				if cfg.Push.GRPCAddr != "" {
+					t.Errorf("expected empty Push.GRPCAddr, got %s", cfg.Push.GRPCAddr)
+				}
+			},
+		},
+		{
+			name: "success with multiple brokers trimmed",
+			modifyEnv: func(env map[string]string) {
+				env["BROKER_BROKERS"] = " broker1:9092 , broker2:9092 "
+			},
+			wantErr: false,
+			checkConfig: func(t *testing.T, cfg config.Config) {
+				want := []string{"broker1:9092", "broker2:9092"}
+				if !slices.Equal(cfg.Broker.Brokers, want) {
+					t.Errorf("expected Broker.Brokers %v, got %v", want, cfg.Broker.Brokers)
 				}
 			},
 		},
@@ -97,7 +174,7 @@ func TestLoad(t *testing.T) {
 				env["POSITION_CHECK_INTERVAL"] = "0s"
 			},
 			wantErr:     true,
-			errContains: "must be greater than zero",
+			errContains: errGreaterThanZero,
 		},
 		{
 			name: "negative POSITION_STALE_AFTER",
@@ -105,7 +182,7 @@ func TestLoad(t *testing.T) {
 				env["POSITION_STALE_AFTER"] = "-10s"
 			},
 			wantErr:     true,
-			errContains: "must be greater than zero",
+			errContains: errGreaterThanZero,
 		},
 		{
 			name: "zero POSITION_WORKERS",
@@ -140,12 +217,74 @@ func TestLoad(t *testing.T) {
 			errContains: "POSITION_QUEUE_SIZE must be greater than zero",
 		},
 		{
-			name: "missing PUSH_HTTP_URL",
+			name: "default PUSH_TRANSPORT to grpc when unset",
 			modifyEnv: func(env map[string]string) {
+				delete(env, "PUSH_TRANSPORT")
+			},
+			wantErr: false,
+			checkConfig: func(t *testing.T, cfg config.Config) {
+				if cfg.Push.Transport != testTransportGRPC {
+					t.Errorf("expected default Push.Transport grpc, got %q", cfg.Push.Transport)
+				}
+			},
+		},
+		{
+			name: "normalize PUSH_TRANSPORT casing and spaces",
+			modifyEnv: func(env map[string]string) {
+				env["PUSH_TRANSPORT"] = " GRPC "
+			},
+			wantErr: false,
+			checkConfig: func(t *testing.T, cfg config.Config) {
+				if cfg.Push.Transport != testTransportGRPC {
+					t.Errorf("expected normalized Push.Transport grpc, got %q", cfg.Push.Transport)
+				}
+			},
+		},
+		{
+			name: "default BROKER_PUBLISH_TIMEOUT when unset",
+			modifyEnv: func(env map[string]string) {
+				delete(env, "BROKER_PUBLISH_TIMEOUT")
+			},
+			wantErr: false,
+			checkConfig: func(t *testing.T, cfg config.Config) {
+				if cfg.Broker.PublishTimeout != 5*time.Second {
+					t.Errorf("expected default Broker.PublishTimeout 5s, got %v", cfg.Broker.PublishTimeout)
+				}
+			},
+		},
+		{
+			name: "zero BROKER_PUBLISH_TIMEOUT",
+			modifyEnv: func(env map[string]string) {
+				env["BROKER_PUBLISH_TIMEOUT"] = "0s"
+			},
+			wantErr:     true,
+			errContains: errGreaterThanZero,
+		},
+		{
+			name: "invalid PUSH_TRANSPORT",
+			modifyEnv: func(env map[string]string) {
+				env["PUSH_TRANSPORT"] = "websocket"
+			},
+			wantErr:     true,
+			errContains: "PUSH_TRANSPORT must be one of",
+		},
+		{
+			name: "missing PUSH_HTTP_URL when transport is http",
+			modifyEnv: func(env map[string]string) {
+				env["PUSH_TRANSPORT"] = testTransportHTTP
 				delete(env, "PUSH_HTTP_URL")
 			},
 			wantErr:     true,
 			errContains: "PUSH_HTTP_URL is required",
+		},
+		{
+			name: "missing PUSH_GRPC_ADDR when transport is grpc",
+			modifyEnv: func(env map[string]string) {
+				env["PUSH_TRANSPORT"] = testTransportGRPC
+				delete(env, "PUSH_GRPC_ADDR")
+			},
+			wantErr:     true,
+			errContains: "PUSH_GRPC_ADDR is required",
 		},
 		{
 			name: "zero PUSH_REQUEST_TIMEOUT",
@@ -153,7 +292,63 @@ func TestLoad(t *testing.T) {
 				env["PUSH_REQUEST_TIMEOUT"] = "0s"
 			},
 			wantErr:     true,
-			errContains: "must be greater than zero",
+			errContains: errGreaterThanZero,
+		},
+		{
+			name: "missing GRPC_ADDR",
+			modifyEnv: func(env map[string]string) {
+				delete(env, "GRPC_ADDR")
+			},
+			wantErr:     true,
+			errContains: "GRPC_ADDR is required",
+		},
+		{
+			name: "missing BROKER_BROKERS",
+			modifyEnv: func(env map[string]string) {
+				delete(env, "BROKER_BROKERS")
+			},
+			wantErr:     true,
+			errContains: "BROKER_BROKERS is required",
+		},
+		{
+			name: "BROKER_BROKERS with empty item",
+			modifyEnv: func(env map[string]string) {
+				env["BROKER_BROKERS"] = "localhost:19092,"
+			},
+			wantErr:     true,
+			errContains: "BROKER_BROKERS contains an empty item",
+		},
+		{
+			name: "missing TRIP_EVENTS_TOPIC",
+			modifyEnv: func(env map[string]string) {
+				delete(env, "TRIP_EVENTS_TOPIC")
+			},
+			wantErr:     true,
+			errContains: "TRIP_EVENTS_TOPIC is required",
+		},
+		{
+			name: "missing TRIP_COMMANDS_TOPIC",
+			modifyEnv: func(env map[string]string) {
+				delete(env, "TRIP_COMMANDS_TOPIC")
+			},
+			wantErr:     true,
+			errContains: "TRIP_COMMANDS_TOPIC is required",
+		},
+		{
+			name: "missing TRIP_COMMANDS_DLQ_TOPIC",
+			modifyEnv: func(env map[string]string) {
+				delete(env, "TRIP_COMMANDS_DLQ_TOPIC")
+			},
+			wantErr:     true,
+			errContains: "TRIP_COMMANDS_DLQ_TOPIC is required",
+		},
+		{
+			name: "missing CONSUMER_GROUP",
+			modifyEnv: func(env map[string]string) {
+				delete(env, "CONSUMER_GROUP")
+			},
+			wantErr:     true,
+			errContains: "CONSUMER_GROUP is required",
 		},
 		{
 			name: "invalid LOG_LEVEL",
@@ -175,7 +370,7 @@ func TestLoad(t *testing.T) {
 		{
 			name: "invalid OTEL_EXPORTER_OTLP_PROTOCOL",
 			modifyEnv: func(env map[string]string) {
-				env["OTEL_EXPORTER_OTLP_PROTOCOL"] = "grpc"
+				env["OTEL_EXPORTER_OTLP_PROTOCOL"] = testTransportGRPC
 			},
 			wantErr:     true,
 			errContains: "must be http/protobuf",

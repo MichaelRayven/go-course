@@ -8,14 +8,34 @@ import (
 	"time"
 )
 
+const (
+	defaultPushTransport        = "grpc"
+	defaultBrokerPublishTimeout = 5 * time.Second
+)
+
 type Config struct {
 	HTTP            HTTPConfig
+	GRPC            GRPCConfig
 	Database        DatabaseConfig
 	Telemetry       TelemetryConfig
 	Positions       PositionsConfig
 	Push            PushConfig
+	Broker          BrokerConfig
 	LogLevel        string
 	ShutdownTimeout time.Duration
+}
+
+type GRPCConfig struct {
+	Addr string
+}
+
+type BrokerConfig struct {
+	Brokers          []string
+	EventsTopic      string
+	CommandsTopic    string
+	CommandsDLQTopic string
+	ConsumerGroup    string
+	PublishTimeout   time.Duration
 }
 
 type PositionsConfig struct {
@@ -25,7 +45,9 @@ type PositionsConfig struct {
 	QueueSize     int
 }
 type PushConfig struct {
-	URL            string
+	Transport      string
+	URL            string // http address
+	GRPCAddr       string // grpc address
 	RequestTimeout time.Duration
 }
 
@@ -89,15 +111,71 @@ func Load() (Config, error) {
 	if err != nil {
 		return Config{}, err
 	}
+	grpcConfig, err := loadGRPCConfig()
+	if err != nil {
+		return Config{}, err
+	}
+	brokerConfig, err := loadBrokerConfig()
+	if err != nil {
+		return Config{}, err
+	}
 
 	return Config{
 		HTTP:            httpConfig,
+		GRPC:            grpcConfig,
 		Database:        databaseConfig,
 		Telemetry:       telemetryConfig,
 		Positions:       positionsConfig,
 		Push:            pushConfig,
+		Broker:          brokerConfig,
 		LogLevel:        logLevel,
 		ShutdownTimeout: shutdownTimeout,
+	}, nil
+}
+
+func loadBrokerConfig() (BrokerConfig, error) {
+	eventsTopic, err := required("TRIP_EVENTS_TOPIC")
+	if err != nil {
+		return BrokerConfig{}, err
+	}
+	commandsTopic, err := required("TRIP_COMMANDS_TOPIC")
+	if err != nil {
+		return BrokerConfig{}, err
+	}
+	commandsDLQTopic, err := required("TRIP_COMMANDS_DLQ_TOPIC")
+	if err != nil {
+		return BrokerConfig{}, err
+	}
+	consumerGroup, err := required("CONSUMER_GROUP")
+	if err != nil {
+		return BrokerConfig{}, err
+	}
+	brokers, err := parseStringList("BROKER_BROKERS")
+	if err != nil {
+		return BrokerConfig{}, err
+	}
+	publishTimeout, err := positiveDurationOrDefault("BROKER_PUBLISH_TIMEOUT", defaultBrokerPublishTimeout)
+	if err != nil {
+		return BrokerConfig{}, err
+	}
+
+	return BrokerConfig{
+		EventsTopic:      eventsTopic,
+		CommandsTopic:    commandsTopic,
+		CommandsDLQTopic: commandsDLQTopic,
+		ConsumerGroup:    consumerGroup,
+		Brokers:          brokers,
+		PublishTimeout:   publishTimeout,
+	}, nil
+}
+
+func loadGRPCConfig() (GRPCConfig, error) {
+	addr, err := required("GRPC_ADDR")
+	if err != nil {
+		return GRPCConfig{}, err
+	}
+	return GRPCConfig{
+		Addr: addr,
 	}, nil
 }
 
@@ -137,9 +215,9 @@ func loadPositionsConfig() (PositionsConfig, error) {
 }
 
 func loadPushConfig() (PushConfig, error) {
-	url, err := required("PUSH_HTTP_URL")
-	if err != nil {
-		return PushConfig{}, err
+	transport := strings.ToLower(strings.TrimSpace(os.Getenv("PUSH_TRANSPORT")))
+	if transport == "" {
+		transport = defaultPushTransport
 	}
 
 	timeout, err := positiveDuration("PUSH_REQUEST_TIMEOUT")
@@ -147,10 +225,32 @@ func loadPushConfig() (PushConfig, error) {
 		return PushConfig{}, err
 	}
 
-	return PushConfig{
-		URL:            url,
-		RequestTimeout: timeout,
-	}, nil
+	switch transport {
+	case "http":
+		url, err := required("PUSH_HTTP_URL")
+		if err != nil {
+			return PushConfig{}, err
+		}
+
+		return PushConfig{
+			Transport:      transport,
+			URL:            url,
+			RequestTimeout: timeout,
+		}, nil
+	case "grpc":
+		grpcAddr, err := required("PUSH_GRPC_ADDR")
+		if err != nil {
+			return PushConfig{}, err
+		}
+
+		return PushConfig{
+			Transport:      transport,
+			GRPCAddr:       grpcAddr,
+			RequestTimeout: timeout,
+		}, nil
+	default:
+		return PushConfig{}, fmt.Errorf("PUSH_TRANSPORT must be one of: http, grpc, got %s", transport)
+	}
 }
 
 func loadHTTPConfig(address string) (HTTPConfig, error) {
@@ -268,6 +368,25 @@ func required(name string) (string, error) {
 	return value, nil
 }
 
+func parseStringList(name string) ([]string, error) {
+	raw, err := required(name)
+	if err != nil {
+		return nil, err
+	}
+
+	parts := strings.Split(raw, ",")
+	result := make([]string, 0, len(parts))
+	for _, p := range parts {
+		trimmed := strings.TrimSpace(p)
+		if trimmed == "" {
+			return nil, fmt.Errorf("%s contains an empty item", name)
+		}
+		result = append(result, trimmed)
+	}
+
+	return result, nil
+}
+
 func positiveDuration(name string) (time.Duration, error) {
 	value, err := required(name)
 	if err != nil {
@@ -283,6 +402,13 @@ func positiveDuration(name string) (time.Duration, error) {
 	}
 
 	return duration, nil
+}
+
+func positiveDurationOrDefault(name string, defaultVal time.Duration) (time.Duration, error) {
+	if strings.TrimSpace(os.Getenv(name)) == "" {
+		return defaultVal, nil
+	}
+	return positiveDuration(name)
 }
 
 func parseInt32(name string) (int32, error) {
