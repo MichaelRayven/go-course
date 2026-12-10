@@ -59,6 +59,10 @@ linters:
               desc: домен не знает про телеметрию
             - pkg: github.com/MichaelRayven/go-course/internal/generated
               desc: домен не знает про API-контракт
+            - pkg: google.golang.org/grpc
+              desc: домен не знает про gRPC
+            - pkg: google.golang.org/protobuf
+              desc: домен не знает про protobuf
         usecase:
           files:
             - "**/internal/usecase/**"
@@ -73,9 +77,21 @@ linters:
               desc: usecase не строит SQL
             - pkg: github.com/MichaelRayven/go-course/internal/generated
               desc: usecase не знает про API-контракт
+            - pkg: google.golang.org/grpc
+              desc: usecase не знает про gRPC
+            - pkg: google.golang.org/protobuf
+              desc: usecase не знает про protobuf
         http:
           files:
             - "**/internal/http/**"
+          deny:
+            - pkg: github.com/MichaelRayven/go-course/internal/repository
+              desc: транспорт ходит в данные только через usecase
+            - pkg: github.com/MichaelRayven/go-course/internal/infra
+              desc: транспорт не знает про инфраструктуру
+        grpc:
+          files:
+            - "**/internal/grpc/**"
           deny:
             - pkg: github.com/MichaelRayven/go-course/internal/repository
               desc: транспорт ходит в данные только через usecase
