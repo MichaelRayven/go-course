@@ -9,6 +9,7 @@ import (
 const (
 	activeDriverIndex       = "one_trip_active_per_driver_idx"
 	postgresUniqueViolation = "23505"
+	colStatus               = "status"
 )
 
 type Repository struct {

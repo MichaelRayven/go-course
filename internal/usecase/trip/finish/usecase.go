@@ -12,20 +12,22 @@ import (
 )
 
 type Usecase struct {
-	repo    tripRepository
-	tx      txManager
-	counter tripCounter
-	logger  *slog.Logger
-	now     func() time.Time
+	repo      tripRepository
+	tx        txManager
+	counter   tripCounter
+	publisher eventPublisher
+	logger    *slog.Logger
+	now       func() time.Time
 }
 
-func New(repo tripRepository, tx txManager, counter tripCounter, logger *slog.Logger, now func() time.Time) *Usecase {
+func New(repo tripRepository, tx txManager, counter tripCounter, publisher eventPublisher, logger *slog.Logger, now func() time.Time) *Usecase {
 	return &Usecase{
-		repo:    repo,
-		tx:      tx,
-		counter: counter,
-		logger:  logger,
-		now:     now,
+		repo:      repo,
+		tx:        tx,
+		counter:   counter,
+		publisher: publisher,
+		logger:    logger,
+		now:       now,
 	}
 }
 
@@ -69,5 +71,15 @@ func (uc *Usecase) Execute(ctx context.Context, id uuid.UUID) (*trip.Trip, error
 
 	uc.counter.Inc(ctx)
 	uc.logger.InfoContext(ctx, "trip finished", "trip_id", finished.ID)
+
+	if uc.publisher != nil {
+		if pubErr := uc.publisher.PublishTripCompleted(ctx, *finished); pubErr != nil {
+			uc.logger.ErrorContext(ctx, "failed to publish trip completed event",
+				"trip_id", finished.ID,
+				"error", pubErr,
+			)
+		}
+	}
+
 	return finished, nil
 }
