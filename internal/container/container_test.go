@@ -38,7 +38,9 @@ func TestClosePool(t *testing.T) {
 			}
 
 			// Slow query holds the connection for 1 second.
-			go pool.Exec(context.Background(), "SELECT pg_sleep(1)")
+			go func() {
+				_, _ = pool.Exec(context.Background(), "SELECT pg_sleep(1)")
+			}()
 			for i := 0; pool.Stat().AcquiredConns() == 0; i++ {
 				if i > 100 {
 					t.Fatal("slow query did not start")

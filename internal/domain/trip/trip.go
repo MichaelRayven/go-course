@@ -31,7 +31,11 @@ type Trip struct {
 	LastPositionAt *time.Time
 }
 
-const reasonEmpty = "must not be empty"
+const (
+	reasonEmpty    = "must not be empty"
+	reasonLatRange = "must be between -90 and 90 degrees"
+	reasonLonRange = "must be between -180 and 180 degrees"
+)
 
 func New(id, userID, driverID uuid.UUID, startPoint, endPoint Coordinates, price int64, startedAt time.Time) (*Trip, error) {
 	if id == uuid.Nil {
@@ -44,16 +48,16 @@ func New(id, userID, driverID uuid.UUID, startPoint, endPoint Coordinates, price
 		return nil, &ValidationError{Field: "DriverID", Reason: reasonEmpty}
 	}
 	if endPoint.Latitude < -90 || endPoint.Latitude > 90 {
-		return nil, &ValidationError{Field: "EndPoint.Latitude", Reason: "must be between -90 and 90 degrees"}
+		return nil, &ValidationError{Field: "EndPoint.Latitude", Reason: reasonLatRange}
 	}
 	if startPoint.Latitude < -90 || startPoint.Latitude > 90 {
-		return nil, &ValidationError{Field: "StartPoint.Latitude", Reason: "must be between -90 and 90 degrees"}
+		return nil, &ValidationError{Field: "StartPoint.Latitude", Reason: reasonLatRange}
 	}
 	if endPoint.Longitude < -180 || endPoint.Longitude > 180 {
-		return nil, &ValidationError{Field: "EndPoint.Longitude", Reason: "must be between -180 and 180 degrees"}
+		return nil, &ValidationError{Field: "EndPoint.Longitude", Reason: reasonLonRange}
 	}
 	if startPoint.Longitude < -180 || startPoint.Longitude > 180 {
-		return nil, &ValidationError{Field: "StartPoint.Longitude", Reason: "must be between -180 and 180 degrees"}
+		return nil, &ValidationError{Field: "StartPoint.Longitude", Reason: reasonLonRange}
 	}
 	if price < 0 {
 		return nil, &ValidationError{Field: "Price", Reason: "cannot be negative"}

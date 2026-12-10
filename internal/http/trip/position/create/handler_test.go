@@ -30,7 +30,7 @@ func setup(t *testing.T) (*create.Handler, *Mockusecase) {
 	return create.New(uc, slog.New(slog.DiscardHandler)), uc
 }
 
-func serve(h *create.Handler, body string, contentType string) *httptest.ResponseRecorder {
+func serve(h *create.Handler, body, contentType string) *httptest.ResponseRecorder {
 	req := httptest.NewRequest(http.MethodPost, "/api/v1/trips/"+tripID.String()+"/positions", strings.NewReader(body))
 	if contentType != "" {
 		req.Header.Set("Content-Type", contentType)

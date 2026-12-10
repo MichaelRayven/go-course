@@ -183,6 +183,7 @@ func (g *Gateway) SendPositionRequest(ctx context.Context, recipientID, tripID u
 	return nil
 }
 
+//nolint:unparam // satisfies pushGateway io.Closer interface
 func (g *Gateway) Close() error {
 	g.client.CloseIdleConnections()
 	return nil
