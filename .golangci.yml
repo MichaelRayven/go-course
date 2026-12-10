@@ -63,6 +63,8 @@ linters:
               desc: домен не знает про gRPC
             - pkg: google.golang.org/protobuf
               desc: домен не знает про protobuf
+            - pkg: github.com/twmb/franz-go
+              desc: домен не знает про Kafka
         usecase:
           files:
             - "**/internal/usecase/**"
@@ -81,6 +83,8 @@ linters:
               desc: usecase не знает про gRPC
             - pkg: google.golang.org/protobuf
               desc: usecase не знает про protobuf
+            - pkg: github.com/twmb/franz-go
+              desc: usecase не знает про Kafka
         http:
           files:
             - "**/internal/http/**"
