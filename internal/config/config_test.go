@@ -46,7 +46,7 @@ func validEnv() map[string]string {
 		"PUSH_GRPC_ADDR":              "localhost:24905",
 		"PUSH_REQUEST_TIMEOUT":        "1s",
 		"BROKER_BROKERS":              "localhost:19092",
-		"BROKER_PUBLISH_TIMEOUT":      "5s",
+		"BROKER_PUBLISH_TIMEOUT":      "1s",
 		"TRIP_EVENTS_TOPIC":           "trip.events.v1",
 		"TRIP_COMMANDS_TOPIC":         "trip.commands.v1",
 		"TRIP_COMMANDS_DLQ_TOPIC":     "trip.commands.v1.dlq",
@@ -99,8 +99,8 @@ func assertValidConfig(t *testing.T, cfg config.Config) {
 	if cfg.Broker.ConsumerGroup != testServiceName {
 		t.Errorf("expected Broker.ConsumerGroup %s, got %s", testServiceName, cfg.Broker.ConsumerGroup)
 	}
-	if cfg.Broker.PublishTimeout != 5*time.Second {
-		t.Errorf("expected Broker.PublishTimeout 5s, got %v", cfg.Broker.PublishTimeout)
+	if cfg.Broker.PublishTimeout != 1*time.Second {
+		t.Errorf("expected Broker.PublishTimeout 1s, got %v", cfg.Broker.PublishTimeout)
 	}
 }
 
@@ -247,10 +247,19 @@ func TestLoad(t *testing.T) {
 			},
 			wantErr: false,
 			checkConfig: func(t *testing.T, cfg config.Config) {
-				if cfg.Broker.PublishTimeout != 5*time.Second {
-					t.Errorf("expected default Broker.PublishTimeout 5s, got %v", cfg.Broker.PublishTimeout)
+				if cfg.Broker.PublishTimeout != 1*time.Second {
+					t.Errorf("expected default Broker.PublishTimeout 1s, got %v", cfg.Broker.PublishTimeout)
 				}
 			},
+		},
+		{
+			name: "BROKER_PUBLISH_TIMEOUT must be less than HTTP_WRITE_TIMEOUT",
+			modifyEnv: func(env map[string]string) {
+				env["HTTP_WRITE_TIMEOUT"] = "5s"
+				env["BROKER_PUBLISH_TIMEOUT"] = "5s"
+			},
+			wantErr:     true,
+			errContains: "BROKER_PUBLISH_TIMEOUT",
 		},
 		{
 			name: "zero BROKER_PUBLISH_TIMEOUT",

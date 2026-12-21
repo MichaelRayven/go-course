@@ -14,6 +14,7 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5/pgxpool"
+	"github.com/twmb/franz-go/pkg/kadm"
 	"github.com/twmb/franz-go/pkg/kgo"
 	"go.opentelemetry.io/otel/propagation"
 
@@ -54,6 +55,8 @@ func TestConsumerEndToEndWithKafkaAndPostgres(t *testing.T) {
 	commandsTopic := "trip.commands.it." + suffix
 	dlqTopic := commandsTopic + ".dlq"
 	group := "trip-service-it-" + suffix
+
+	createTestTopics(t, ctx, brokers, commandsTopic, dlqTopic)
 
 	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
 	now := func() time.Time { return time.Now().UTC() }
@@ -198,4 +201,38 @@ func waitUntil(t *testing.T, timeout time.Duration, cond func() bool, desc strin
 		}
 		<-ticker.C
 	}
+}
+
+func createTestTopics(t *testing.T, ctx context.Context, brokers []string, topics ...string) {
+	t.Helper()
+
+	cl, err := kgo.NewClient(kgo.SeedBrokers(brokers...))
+	if err != nil {
+		t.Fatalf("create admin kafka client: %v", err)
+	}
+	defer cl.Close()
+
+	adm := kadm.NewClient(cl)
+	createCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+
+	resp, err := adm.CreateTopics(createCtx, 1, 1, nil, topics...)
+	if err != nil {
+		t.Fatalf("create test topics %v: %v", topics, err)
+	}
+	if err := resp.Error(); err != nil {
+		t.Fatalf("create test topics response %v: %v", topics, err)
+	}
+
+	t.Cleanup(func() {
+		delCl, err := kgo.NewClient(kgo.SeedBrokers(brokers...))
+		if err != nil {
+			return
+		}
+		defer delCl.Close()
+
+		delCtx, cancelDel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancelDel()
+		_, _ = kadm.NewClient(delCl).DeleteTopics(delCtx, topics...)
+	})
 }

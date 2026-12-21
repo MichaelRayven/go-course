@@ -10,7 +10,7 @@ import (
 
 const (
 	defaultPushTransport        = "grpc"
-	defaultBrokerPublishTimeout = 5 * time.Second
+	defaultBrokerPublishTimeout = 1 * time.Second
 )
 
 type Config struct {
@@ -118,6 +118,13 @@ func Load() (Config, error) {
 	brokerConfig, err := loadBrokerConfig()
 	if err != nil {
 		return Config{}, err
+	}
+	if brokerConfig.PublishTimeout >= httpConfig.WriteTimeout {
+		return Config{}, fmt.Errorf(
+			"BROKER_PUBLISH_TIMEOUT (%s) must be less than HTTP_WRITE_TIMEOUT (%s)",
+			brokerConfig.PublishTimeout,
+			httpConfig.WriteTimeout,
+		)
 	}
 
 	return Config{

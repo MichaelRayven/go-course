@@ -1,6 +1,7 @@
 package trip
 
 import (
+	"math"
 	"time"
 
 	"github.com/google/uuid"
@@ -47,17 +48,11 @@ func New(id, userID, driverID uuid.UUID, startPoint, endPoint Coordinates, price
 	if driverID == uuid.Nil {
 		return nil, &ValidationError{Field: "DriverID", Reason: reasonEmpty}
 	}
-	if endPoint.Latitude < -90 || endPoint.Latitude > 90 {
-		return nil, &ValidationError{Field: "EndPoint.Latitude", Reason: reasonLatRange}
+	if err := validateCoordinates("EndPoint", endPoint); err != nil {
+		return nil, err
 	}
-	if startPoint.Latitude < -90 || startPoint.Latitude > 90 {
-		return nil, &ValidationError{Field: "StartPoint.Latitude", Reason: reasonLatRange}
-	}
-	if endPoint.Longitude < -180 || endPoint.Longitude > 180 {
-		return nil, &ValidationError{Field: "EndPoint.Longitude", Reason: reasonLonRange}
-	}
-	if startPoint.Longitude < -180 || startPoint.Longitude > 180 {
-		return nil, &ValidationError{Field: "StartPoint.Longitude", Reason: reasonLonRange}
+	if err := validateCoordinates("StartPoint", startPoint); err != nil {
+		return nil, err
 	}
 	if price < 0 {
 		return nil, &ValidationError{Field: "Price", Reason: "cannot be negative"}
@@ -75,6 +70,16 @@ func New(id, userID, driverID uuid.UUID, startPoint, endPoint Coordinates, price
 		FinishedAt:     nil,
 		LastPositionAt: nil,
 	}, nil
+}
+
+func validateCoordinates(prefix string, c Coordinates) error {
+	if math.IsNaN(c.Latitude) || c.Latitude < -90 || c.Latitude > 90 {
+		return &ValidationError{Field: prefix + ".Latitude", Reason: reasonLatRange}
+	}
+	if math.IsNaN(c.Longitude) || c.Longitude < -180 || c.Longitude > 180 {
+		return &ValidationError{Field: prefix + ".Longitude", Reason: reasonLonRange}
+	}
+	return nil
 }
 
 func (t *Trip) Finish(at time.Time) error {

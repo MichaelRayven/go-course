@@ -27,6 +27,7 @@ const (
 	instrumentationScope = "github.com/MichaelRayven/go-course/internal/consumer/tripcommands"
 	defaultCommitTimeout = 5 * time.Second
 	lagQueryTimeout      = 2 * time.Second
+	rewindBackoff        = 200 * time.Millisecond
 )
 
 type Config struct {
@@ -74,6 +75,7 @@ func New(
 		kgo.ConsumerGroup(cfg.Group),
 		kgo.ConsumeTopics(cfg.Topic),
 		kgo.DisableAutoCommit(),
+		kgo.BlockRebalanceOnPoll(),
 	)
 	if err != nil {
 		return nil, fmt.Errorf("create kafka consumer client: %w", err)
@@ -192,15 +194,14 @@ func (c *Consumer) registerLagGauge(meter metric.Meter) error {
 			return nil
 		}
 
-		var total int64
-		if topicLag, ok := lags[c.group]; ok {
-			if partLags, ok := topicLag.Lag[c.topic]; ok {
-				for _, pl := range partLags {
-					if pl.Lag > 0 {
-						total += pl.Lag
-					}
-				}
-			}
+		total, calcErr := CalculateTopicLag(lags, c.group, c.topic)
+		if calcErr != nil {
+			c.logger.WarnContext(ctx, "skipping incomplete consumer lag observation",
+				"group", c.group,
+				"topic", c.topic,
+				"error", calcErr,
+			)
+			return nil
 		}
 
 		o.ObserveInt64(lagGauge, total)
@@ -212,6 +213,34 @@ func (c *Consumer) registerLagGauge(meter metric.Meter) error {
 
 	c.lagReg = reg
 	return nil
+}
+
+func CalculateTopicLag(lags kadm.DescribedGroupLags, group, topic string) (int64, error) {
+	groupLag, ok := lags[group]
+	if !ok {
+		return 0, fmt.Errorf("consumer group %q not found in lag response", group)
+	}
+	if err := groupLag.Error(); err != nil {
+		return 0, fmt.Errorf("group %q lag error: %w", group, err)
+	}
+
+	partLags, ok := groupLag.Lag[topic]
+	if !ok || len(partLags) == 0 {
+		return 0, fmt.Errorf("no partition lag data for topic %q in group %q", topic, group)
+	}
+
+	var total int64
+	for partID, pl := range partLags {
+		if pl.Err != nil {
+			return 0, fmt.Errorf("topic %q partition %d lag error: %w", topic, partID, pl.Err)
+		}
+		if pl.Lag < 0 {
+			return 0, fmt.Errorf("topic %q partition %d returned invalid lag %d", topic, partID, pl.Lag)
+		}
+		total += pl.Lag
+	}
+
+	return total, nil
 }
 
 func (c *Consumer) Start(ctx context.Context) {
@@ -234,6 +263,7 @@ func (c *Consumer) run(ctx context.Context) {
 	for {
 		fetches := c.client.PollFetches(ctx)
 		if ctx.Err() != nil {
+			c.client.AllowRebalance()
 			return
 		}
 
@@ -248,7 +278,11 @@ func (c *Consumer) run(ctx context.Context) {
 			)
 		})
 
-		var partWG sync.WaitGroup
+		var (
+			partWG   sync.WaitGroup
+			rewindMu sync.Mutex
+			rewind   map[string]map[int32]kgo.EpochOffset
+		)
 		fetches.EachPartition(func(p kgo.FetchTopicPartition) {
 			if len(p.Records) == 0 {
 				return
@@ -256,26 +290,65 @@ func (c *Consumer) run(ctx context.Context) {
 			partWG.Add(1)
 			go func(records []*kgo.Record) {
 				defer partWG.Done()
-				c.processPartition(ctx, records)
+				if failed := c.ProcessPartition(ctx, records, c.commitRecord); failed != nil {
+					rewindMu.Lock()
+					if rewind == nil {
+						rewind = make(map[string]map[int32]kgo.EpochOffset)
+					}
+					if rewind[failed.Topic] == nil {
+						rewind[failed.Topic] = make(map[int32]kgo.EpochOffset)
+					}
+					rewind[failed.Topic][failed.Partition] = kgo.EpochOffset{
+						Epoch:  failed.LeaderEpoch,
+						Offset: failed.Offset,
+					}
+					rewindMu.Unlock()
+				}
 			}(p.Records)
 		})
 		partWG.Wait()
+
+		if len(rewind) > 0 {
+			c.client.SetOffsets(rewind)
+		}
+		c.client.AllowRebalance()
+
+		if len(rewind) > 0 && ctx.Err() == nil {
+			timer := time.NewTimer(rewindBackoff)
+			select {
+			case <-timer.C:
+			case <-ctx.Done():
+				timer.Stop()
+			}
+		}
 	}
 }
 
-func (c *Consumer) processPartition(ctx context.Context, records []*kgo.Record) {
+func (c *Consumer) commitRecord(ctx context.Context, rec *kgo.Record) error {
+	return c.client.CommitRecords(ctx, rec)
+}
+
+// ProcessPartition processes records within a single partition sequentially.
+// If handling (DLQ forward), offset commit, or shutdown interrupts the batch,
+// it returns the first uncommitted record so the caller can rewind the
+// partition fetch cursor back to that offset before the next poll.
+func (c *Consumer) ProcessPartition(
+	ctx context.Context,
+	records []*kgo.Record,
+	commit func(context.Context, *kgo.Record) error,
+) *kgo.Record {
 	for _, rec := range records {
 		if ctx.Err() != nil {
-			return
+			return rec
 		}
 		// Finish processing the current record even if shutdown starts mid-record.
 		recordCtx := context.WithoutCancel(ctx)
 		if !c.HandleRecord(recordCtx, rec) {
-			return
+			return rec
 		}
 
 		commitCtx, cancel := context.WithTimeout(recordCtx, c.commitTimeout)
-		err := c.client.CommitRecords(commitCtx, rec)
+		err := commit(commitCtx, rec)
 		cancel()
 		if err != nil {
 			c.logger.ErrorContext(recordCtx, "failed to commit kafka offset",
@@ -284,9 +357,10 @@ func (c *Consumer) processPartition(ctx context.Context, records []*kgo.Record) 
 				"offset", rec.Offset,
 				"error", err,
 			)
-			return
+			return rec
 		}
 	}
+	return nil
 }
 
 // HandleRecord processes a single Kafka record with W3C TraceContext extraction.

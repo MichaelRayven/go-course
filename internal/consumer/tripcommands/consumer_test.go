@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/twmb/franz-go/pkg/kadm"
 	"github.com/twmb/franz-go/pkg/kgo"
 	"go.opentelemetry.io/otel/propagation"
 	sdkmetric "go.opentelemetry.io/otel/sdk/metric"
@@ -253,6 +254,63 @@ func TestHandleRecordDLQFailureReturnsFalse(t *testing.T) {
 	}
 }
 
+func TestProcessPartitionRewindsOnDLQFailure(t *testing.T) {
+	c, m, _ := setupConsumer(t, nil)
+
+	m.dlq.EXPECT().
+		Publish(gomock.Any(), testDLQTopic, gomock.Any(), gomock.Any(), gomock.Any()).
+		Return(errors.New("broker unavailable"))
+
+	rec0 := &kgo.Record{Topic: testCommandsTopic, Partition: 0, Offset: 0, Value: []byte(`{broken`)}
+	rec1 := &kgo.Record{Topic: testCommandsTopic, Partition: 0, Offset: 1, Value: validCommandJSON(uuid.New(), uuid.New(), uuid.New())}
+
+	var committed []int64
+	failed := c.ProcessPartition(context.Background(), []*kgo.Record{rec0, rec1}, func(_ context.Context, r *kgo.Record) error {
+		committed = append(committed, r.Offset)
+		return nil
+	})
+
+	if failed == nil || failed.Offset != 0 {
+		t.Fatalf("expected rewind to offset 0, got %+v", failed)
+	}
+	if len(committed) != 0 {
+		t.Fatalf("expected no committed offsets, got %v", committed)
+	}
+}
+
+func TestProcessPartitionRewindsOnCommitFailure(t *testing.T) {
+	c, m, fixedNow := setupConsumer(t, nil)
+
+	cmd0, user0, driver0, trip0 := uuid.New(), uuid.New(), uuid.New(), uuid.New()
+	cmd1, user1, driver1, trip1 := uuid.New(), uuid.New(), uuid.New(), uuid.New()
+
+	m.runTx()
+	m.runTx()
+	gomock.InOrder(
+		m.inbox.EXPECT().Exists(gomock.Any(), cmd0).Return(false, nil),
+		m.creator.EXPECT().Execute(gomock.Any(), gomock.Any()).Return(&trip.Trip{ID: trip0}, nil),
+		m.inbox.EXPECT().MarkProcessed(gomock.Any(), cmd0, trip0, fixedNow).Return(true, nil),
+		m.inbox.EXPECT().Exists(gomock.Any(), cmd1).Return(false, nil),
+		m.creator.EXPECT().Execute(gomock.Any(), gomock.Any()).Return(&trip.Trip{ID: trip1}, nil),
+		m.inbox.EXPECT().MarkProcessed(gomock.Any(), cmd1, trip1, fixedNow).Return(true, nil),
+	)
+
+	rec0 := &kgo.Record{Topic: testCommandsTopic, Partition: 0, Offset: 0, Value: validCommandJSON(cmd0, user0, driver0)}
+	rec1 := &kgo.Record{Topic: testCommandsTopic, Partition: 0, Offset: 1, Value: validCommandJSON(cmd1, user1, driver1)}
+	rec2 := &kgo.Record{Topic: testCommandsTopic, Partition: 0, Offset: 2, Value: validCommandJSON(uuid.New(), uuid.New(), uuid.New())}
+
+	failed := c.ProcessPartition(context.Background(), []*kgo.Record{rec0, rec1, rec2}, func(_ context.Context, r *kgo.Record) error {
+		if r.Offset == 1 {
+			return errors.New("commit failed")
+		}
+		return nil
+	})
+
+	if failed == nil || failed.Offset != 1 {
+		t.Fatalf("expected rewind to offset 1, got %+v", failed)
+	}
+}
+
 func TestHandleRecordPropagatesW3CTraceContext(t *testing.T) {
 	exporter := tracetest.NewInMemoryExporter()
 	tp := sdktrace.NewTracerProvider(sdktrace.WithSyncer(exporter))
@@ -310,5 +368,94 @@ func TestHandleRecordPropagatesW3CTraceContext(t *testing.T) {
 	}
 	if !foundConsumeSpan {
 		t.Fatalf("consume span not exported")
+	}
+}
+
+func TestCalculateTopicLag(t *testing.T) {
+	const group = "trip-service"
+
+	tests := []struct {
+		name    string
+		lags    kadm.DescribedGroupLags
+		want    int64
+		wantErr bool
+	}{
+		{
+			name: "sums all healthy partitions",
+			lags: kadm.DescribedGroupLags{
+				group: {
+					Group: group,
+					Lag: kadm.GroupLag{
+						testCommandsTopic: {
+							0: {Topic: testCommandsTopic, Partition: 0, Lag: 3},
+							1: {Topic: testCommandsTopic, Partition: 1, Lag: 7},
+						},
+					},
+				},
+			},
+			want: 10,
+		},
+		{
+			name:    "missing group",
+			lags:    kadm.DescribedGroupLags{},
+			wantErr: true,
+		},
+		{
+			name: "group describe error",
+			lags: kadm.DescribedGroupLags{
+				group: {
+					Group:       group,
+					DescribeErr: errors.New("coordinator not available"),
+				},
+			},
+			wantErr: true,
+		},
+		{
+			name: "group fetch error",
+			lags: kadm.DescribedGroupLags{
+				group: {
+					Group:    group,
+					FetchErr: errors.New("offset fetch failed"),
+				},
+			},
+			wantErr: true,
+		},
+		{
+			name: "missing topic data",
+			lags: kadm.DescribedGroupLags{
+				group: {
+					Group: group,
+					Lag:   kadm.GroupLag{},
+				},
+			},
+			wantErr: true,
+		},
+		{
+			name: "partial partition error skips observation",
+			lags: kadm.DescribedGroupLags{
+				group: {
+					Group: group,
+					Lag: kadm.GroupLag{
+						testCommandsTopic: {
+							0: {Topic: testCommandsTopic, Partition: 0, Lag: 5},
+							1: {Topic: testCommandsTopic, Partition: 1, Lag: -1, Err: errors.New("leader not available")},
+						},
+					},
+				},
+			},
+			wantErr: true,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got, err := tripcommands.CalculateTopicLag(tt.lags, group, testCommandsTopic)
+			if (err != nil) != tt.wantErr {
+				t.Fatalf("CalculateTopicLag() error = %v, wantErr %v", err, tt.wantErr)
+			}
+			if !tt.wantErr && got != tt.want {
+				t.Errorf("CalculateTopicLag() = %d, want %d", got, tt.want)
+			}
+		})
 	}
 }

@@ -5,6 +5,7 @@ import (
 	"errors"
 	"io"
 	"log/slog"
+	"math"
 	"net"
 	"testing"
 	"time"
@@ -244,6 +245,23 @@ func TestCreateTrip(t *testing.T) {
 			}
 		})
 	}
+
+	t.Run("NaN coordinates return InvalidArgument", func(t *testing.T) {
+		env.createStub.fn = func(_ context.Context, input createuc.Input) (*trip.Trip, error) {
+			return trip.New(uuid.New(), input.UserID, input.DriverID, input.StartPoint, input.EndPoint, input.Price, time.Now().UTC())
+		}
+		nanReq := &tripv1.CreateTripRequest{
+			UserId:     tr.UserID.String(),
+			DriverId:   tr.DriverID.String(),
+			StartPoint: &tripv1.Coordinates{Latitude: math.NaN(), Longitude: 30.3146},
+			EndPoint:   &tripv1.Coordinates{Latitude: 59.9290, Longitude: 30.3626},
+			Price:      tr.Price,
+		}
+		_, err := env.client.CreateTrip(context.Background(), nanReq)
+		if got := status.Code(err); got != codes.InvalidArgument {
+			t.Fatalf("code = %s, want InvalidArgument (err=%v)", got, err)
+		}
+	})
 }
 
 func TestGetAndFinishTrip(t *testing.T) {
@@ -341,6 +359,20 @@ func TestPositionsRPCs(t *testing.T) {
 		})
 		if status.Code(err) != codes.FailedPrecondition {
 			t.Fatalf("code = %s, want FailedPrecondition", status.Code(err))
+		}
+	})
+
+	t.Run("AddPosition NaN coordinates return InvalidArgument", func(t *testing.T) {
+		env.createPos.fn = func(_ context.Context, input createposuc.Input) (*trip.Position, error) {
+			return trip.NewPosition(input.TripID, input.Coordinates, input.RecordedAt, t0)
+		}
+		_, err := env.client.AddPosition(context.Background(), &tripv1.AddPositionRequest{
+			TripId:      tripID.String(),
+			Coordinates: &tripv1.Coordinates{Latitude: 59.93, Longitude: math.NaN()},
+			RecordedAt:  timestamppb.New(t0),
+		})
+		if got := status.Code(err); got != codes.InvalidArgument {
+			t.Fatalf("code = %s, want InvalidArgument (err=%v)", got, err)
 		}
 	})
 

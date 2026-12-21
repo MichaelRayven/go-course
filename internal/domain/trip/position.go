@@ -19,17 +19,8 @@ func NewPosition(tripID uuid.UUID, coords Coordinates, recordedAt, createdAt tim
 		return nil, &ValidationError{Field: "TripID", Reason: reasonEmpty}
 	}
 
-	if coords.Latitude < -90 || coords.Latitude > 90 {
-		return nil, &ValidationError{
-			Field:  "Coordinates.Latitude",
-			Reason: reasonLatRange,
-		}
-	}
-	if coords.Longitude < -180 || coords.Longitude > 180 {
-		return nil, &ValidationError{
-			Field:  "Coordinates.Longitude",
-			Reason: reasonLonRange,
-		}
+	if err := validateCoordinates("Coordinates", coords); err != nil {
+		return nil, err
 	}
 	if recordedAt.IsZero() {
 		return nil, &ValidationError{

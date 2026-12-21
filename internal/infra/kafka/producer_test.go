@@ -103,3 +103,34 @@ func TestProducerPublishError(t *testing.T) {
 		t.Fatalf("expected error, got nil")
 	}
 }
+
+type hangingSyncProducer struct{}
+
+func (hangingSyncProducer) ProduceSync(ctx context.Context, rs ...*kgo.Record) kgo.ProduceResults {
+	<-ctx.Done()
+	results := make(kgo.ProduceResults, 0, len(rs))
+	for _, r := range rs {
+		results = append(results, kgo.ProduceResult{Record: r, Err: ctx.Err()})
+	}
+	return results
+}
+
+func (hangingSyncProducer) Close() {}
+
+func TestProducerPublishTimesOutWhenBrokerHangs(t *testing.T) {
+	p, err := kafka.NewProducerWithClient(hangingSyncProducer{}, 50*time.Millisecond, nil, nil, nil)
+	if err != nil {
+		t.Fatalf("NewProducerWithClient: %v", err)
+	}
+
+	start := time.Now()
+	err = p.Publish(context.Background(), "trip.events.v1", []byte("k"), []byte("v"), nil)
+	elapsed := time.Since(start)
+
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("expected context.DeadlineExceeded, got %v", err)
+	}
+	if elapsed > 500*time.Millisecond {
+		t.Fatalf("Publish took too long (%v) on hanging broker", elapsed)
+	}
+}

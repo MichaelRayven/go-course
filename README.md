@@ -75,7 +75,7 @@ make test-integration  # тесты репозитория на PostgreSQL из 
 | `PUSH_GRPC_ADDR` | адрес gRPC Push Service (генерируется `tripgoctl`) |
 | `PUSH_REQUEST_TIMEOUT` | таймаут вызова Push Service (`1s`) |
 | `BROKER_BROKERS` | список адресов брокера Kafka/Redpanda через запятую |
-| `BROKER_PUBLISH_TIMEOUT` | таймаут синхронной публикации в брокер (`5s` по умолчанию) |
+| `BROKER_PUBLISH_TIMEOUT` | таймаут синхронной публикации в брокер (`1s` по умолчанию; должен быть строго меньше `HTTP_WRITE_TIMEOUT`) |
 | `TRIP_EVENTS_TOPIC` | топик исходящих событий (`trip.events.v1`) |
 | `TRIP_COMMANDS_TOPIC` | топик входящих команд (`trip.commands.v1`) |
 | `TRIP_COMMANDS_DLQ_TOPIC` | топик DLQ (`trip.commands.v1.dlq`) |
