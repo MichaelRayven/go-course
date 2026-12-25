@@ -175,6 +175,7 @@ func (g *Gateway) SendPositionRequest(ctx context.Context, recipientID, tripID u
 		return httpErr
 	}
 
+	// read and discard remaining body to reuse the connection
 	_, _ = io.Copy(io.Discard, resp.Body)
 
 	g.requests.Add(ctx, 1, metric.WithAttributes(attribute.String("result", "success")))

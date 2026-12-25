@@ -9,3 +9,5 @@ bin/
 
 # Test coverage
 coverage.out
+
+docs/
