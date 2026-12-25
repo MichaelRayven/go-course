@@ -2,12 +2,18 @@ package trip_test
 
 import (
 	"errors"
+	"math"
 	"testing"
 	"time"
 
 	"github.com/google/uuid"
 
 	"github.com/MichaelRayven/go-course/internal/domain/trip"
+)
+
+const (
+	fieldCoordsLat = "Coordinates.Latitude"
+	fieldCoordsLon = "Coordinates.Longitude"
 )
 
 func TestNewPosition(t *testing.T) {
@@ -50,7 +56,7 @@ func TestNewPosition(t *testing.T) {
 			coords:     trip.Coordinates{Latitude: -90.0001, Longitude: 30.3350},
 			recordedAt: now,
 			wantErr:    true,
-			errField:   "Coordinates.Latitude",
+			errField:   fieldCoordsLat,
 		},
 		{
 			name:       "latitude too high",
@@ -58,7 +64,7 @@ func TestNewPosition(t *testing.T) {
 			coords:     trip.Coordinates{Latitude: 90.0001, Longitude: 30.3350},
 			recordedAt: now,
 			wantErr:    true,
-			errField:   "Coordinates.Latitude",
+			errField:   fieldCoordsLat,
 		},
 		{
 			name:       "longitude too low",
@@ -66,7 +72,7 @@ func TestNewPosition(t *testing.T) {
 			coords:     trip.Coordinates{Latitude: 59.9350, Longitude: -180.0001},
 			recordedAt: now,
 			wantErr:    true,
-			errField:   "Coordinates.Longitude",
+			errField:   fieldCoordsLon,
 		},
 		{
 			name:       "longitude too high",
@@ -74,7 +80,23 @@ func TestNewPosition(t *testing.T) {
 			coords:     trip.Coordinates{Latitude: 59.9350, Longitude: 180.0001},
 			recordedAt: now,
 			wantErr:    true,
-			errField:   "Coordinates.Longitude",
+			errField:   fieldCoordsLon,
+		},
+		{
+			name:       "latitude is NaN",
+			tripID:     validTripID,
+			coords:     trip.Coordinates{Latitude: math.NaN(), Longitude: 30.3350},
+			recordedAt: now,
+			wantErr:    true,
+			errField:   fieldCoordsLat,
+		},
+		{
+			name:       "longitude is NaN",
+			tripID:     validTripID,
+			coords:     trip.Coordinates{Latitude: 59.9350, Longitude: math.NaN()},
+			recordedAt: now,
+			wantErr:    true,
+			errField:   fieldCoordsLon,
 		},
 		{
 			name:       "zero recorded at",

@@ -102,7 +102,7 @@ func (p *Pool) Start(ctx context.Context) {
 
 		for i := 0; i < p.workersCount; i++ {
 			p.wg.Add(1)
-			go p.worker(p.ctx, i)
+			go p.worker(p.ctx)
 		}
 	})
 }
@@ -130,7 +130,7 @@ func (p *Pool) Stop(ctx context.Context) error {
 	}
 }
 
-func (p *Pool) worker(ctx context.Context, id int) {
+func (p *Pool) worker(ctx context.Context) {
 	defer p.wg.Done()
 
 	for {

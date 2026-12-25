@@ -2,6 +2,7 @@ package trip_test
 
 import (
 	"errors"
+	"math"
 	"reflect"
 	"testing"
 	"time"
@@ -9,6 +10,13 @@ import (
 	"github.com/google/uuid"
 
 	"github.com/MichaelRayven/go-course/internal/domain/trip"
+)
+
+const (
+	fieldStartLat = "StartPoint.Latitude"
+	fieldStartLon = "StartPoint.Longitude"
+	fieldEndLat   = "EndPoint.Latitude"
+	fieldEndLon   = "EndPoint.Longitude"
 )
 
 type newArgs struct {
@@ -87,56 +95,84 @@ func TestNewInvalid(t *testing.T) {
 			modify: func(a *newArgs) {
 				a.end.Latitude = 90.0001
 			},
-			wantField: "EndPoint.Latitude",
+			wantField: fieldEndLat,
 		},
 		{
 			name: "end point latitude too small",
 			modify: func(a *newArgs) {
 				a.end.Latitude = -90.0001
 			},
-			wantField: "EndPoint.Latitude",
+			wantField: fieldEndLat,
 		},
 		{
 			name: "end point longitude too big",
 			modify: func(a *newArgs) {
 				a.end.Longitude = 180.0001
 			},
-			wantField: "EndPoint.Longitude",
+			wantField: fieldEndLon,
 		},
 		{
 			name: "end point longitude too small",
 			modify: func(a *newArgs) {
 				a.end.Longitude = -180.0001
 			},
-			wantField: "EndPoint.Longitude",
+			wantField: fieldEndLon,
 		},
 		{
 			name: "start point latitude too big",
 			modify: func(a *newArgs) {
 				a.start.Latitude = 90.0001
 			},
-			wantField: "StartPoint.Latitude",
+			wantField: fieldStartLat,
 		},
 		{
 			name: "start point latitude too small",
 			modify: func(a *newArgs) {
 				a.start.Latitude = -90.0001
 			},
-			wantField: "StartPoint.Latitude",
+			wantField: fieldStartLat,
 		},
 		{
 			name: "start point longitude too big",
 			modify: func(a *newArgs) {
 				a.start.Longitude = 180.0001
 			},
-			wantField: "StartPoint.Longitude",
+			wantField: fieldStartLon,
 		},
 		{
 			name: "start point longitude too small",
 			modify: func(a *newArgs) {
 				a.start.Longitude = -180.0001
 			},
-			wantField: "StartPoint.Longitude",
+			wantField: fieldStartLon,
+		},
+		{
+			name: "start point latitude is NaN",
+			modify: func(a *newArgs) {
+				a.start.Latitude = math.NaN()
+			},
+			wantField: fieldStartLat,
+		},
+		{
+			name: "start point longitude is NaN",
+			modify: func(a *newArgs) {
+				a.start.Longitude = math.NaN()
+			},
+			wantField: fieldStartLon,
+		},
+		{
+			name: "end point latitude is NaN",
+			modify: func(a *newArgs) {
+				a.end.Latitude = math.NaN()
+			},
+			wantField: fieldEndLat,
+		},
+		{
+			name: "end point longitude is NaN",
+			modify: func(a *newArgs) {
+				a.end.Longitude = math.NaN()
+			},
+			wantField: fieldEndLon,
 		},
 		{
 			name: "negative price",

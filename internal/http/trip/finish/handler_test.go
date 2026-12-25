@@ -1,6 +1,7 @@
 package finish_test
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"log/slog"
@@ -16,6 +17,7 @@ import (
 	"github.com/MichaelRayven/go-course/internal/domain/trip"
 	api "github.com/MichaelRayven/go-course/internal/generated"
 	"github.com/MichaelRayven/go-course/internal/http/trip/finish"
+	finishuc "github.com/MichaelRayven/go-course/internal/usecase/trip/finish"
 )
 
 var (
@@ -115,5 +117,96 @@ func assertProblem(t *testing.T, rec *httptest.ResponseRecorder, wantStatus int,
 	}
 	if p.Code != wantCode {
 		t.Errorf("code = %q, want %q", p.Code, wantCode)
+	}
+}
+
+type stubFinishRepo struct {
+	tr *trip.Trip
+}
+
+func (r *stubFinishRepo) Fetch(_ context.Context, _ uuid.UUID) (*trip.Trip, error) {
+	cp := *r.tr
+	return &cp, nil
+}
+
+func (r *stubFinishRepo) Finish(_ context.Context, _ trip.Trip) error {
+	return nil
+}
+
+func (r *stubFinishRepo) AddStatusHistory(_ context.Context, _ trip.StatusChange) error {
+	return nil
+}
+
+type stubTx struct{}
+
+func (stubTx) Do(ctx context.Context, fn func(ctx context.Context) error) error { return fn(ctx) }
+
+type stubCounter struct{}
+
+func (stubCounter) Inc(context.Context) {}
+
+type hangingPublisher struct {
+	timeout time.Duration
+}
+
+func (p hangingPublisher) PublishTripCompleted(ctx context.Context, _ trip.Trip) error {
+	pubCtx, cancel := context.WithTimeout(ctx, p.timeout)
+	defer cancel()
+	<-pubCtx.Done()
+	return pubCtx.Err()
+}
+
+func TestFinishTripReturns200WhenBrokerHangs(t *testing.T) {
+	tr, err := trip.New(
+		tripID,
+		uuid.UUID{15: 1},
+		uuid.UUID{15: 2},
+		trip.Coordinates{Latitude: 10, Longitude: 20},
+		trip.Coordinates{Latitude: 30, Longitude: 40},
+		100,
+		time.Date(2026, 1, 1, 12, 0, 0, 0, time.UTC),
+	)
+	if err != nil {
+		t.Fatalf("trip.New: %v", err)
+	}
+
+	uc := finishuc.New(
+		&stubFinishRepo{tr: tr},
+		stubTx{},
+		stubCounter{},
+		hangingPublisher{timeout: 80 * time.Millisecond},
+		slog.New(slog.DiscardHandler),
+		func() time.Time { return finishedAt },
+	)
+	h := finish.New(uc, slog.New(slog.DiscardHandler))
+
+	srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		h.FinishTrip(w, r, tripID)
+	}))
+	srv.Config.WriteTimeout = 300 * time.Millisecond
+	srv.Start()
+	defer srv.Close()
+
+	req, err := http.NewRequestWithContext(context.Background(), http.MethodPost, srv.URL, http.NoBody)
+	if err != nil {
+		t.Fatalf("new request: %v", err)
+	}
+
+	resp, err := srv.Client().Do(req)
+	if err != nil {
+		t.Fatalf("HTTP finish request failed (connection aborted?): %v", err)
+	}
+	defer func() { _ = resp.Body.Close() }()
+
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("status = %d, want %d", resp.StatusCode, http.StatusOK)
+	}
+
+	var got api.Trip
+	if err := json.NewDecoder(resp.Body).Decode(&got); err != nil {
+		t.Fatalf("decode response body: %v", err)
+	}
+	if got.Id != tripID || got.Status != api.Completed {
+		t.Fatalf("unexpected trip in response: %+v", got)
 	}
 }

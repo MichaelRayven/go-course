@@ -23,3 +23,7 @@ type txManager interface {
 type tripCounter interface {
 	Inc(ctx context.Context)
 }
+
+type eventPublisher interface {
+	PublishTripCompleted(ctx context.Context, t trip.Trip) error
+}

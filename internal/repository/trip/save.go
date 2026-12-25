@@ -71,8 +71,8 @@ func (r *Repository) Finish(ctx context.Context, t trip.Trip) error {
 		Set("finished_at", t.FinishedAt).
 		Set("updated_at", t.FinishedAt).
 		Where(squirrel.Eq{
-			"id":     t.ID,
-			"status": trip.StatusActive,
+			"id":      t.ID,
+			colStatus: trip.StatusActive,
 		}).
 		PlaceholderFormat(squirrel.Dollar).
 		ToSql()
@@ -140,8 +140,8 @@ func (r *Repository) AddPosition(ctx context.Context, pos trip.Position) (*trip.
 		Set("last_position_at", squirrel.Expr("CASE WHEN last_position_at IS NULL THEN ? ELSE GREATEST(last_position_at, ?) END", pos.RecordedAt, pos.RecordedAt)).
 		Set("updated_at", squirrel.Expr("now()")).
 		Where(squirrel.Eq{
-			"id":     pos.TripID,
-			"status": trip.StatusActive,
+			"id":      pos.TripID,
+			colStatus: trip.StatusActive,
 		}).
 		PlaceholderFormat(squirrel.Dollar).
 		ToSql()

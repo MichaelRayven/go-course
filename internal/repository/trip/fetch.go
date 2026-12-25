@@ -76,7 +76,7 @@ func (r *Repository) FetchPositions(ctx context.Context, tripID uuid.UUID) ([]tr
 func (r *Repository) FetchStaleTrips(ctx context.Context, staleAfter time.Duration, limit int) ([]StaleTrip, error) {
 	builder := squirrel.Select("id", "driver_id", "COALESCE(last_position_at, started_at) AS last_seen").
 		From("trips").
-		Where(squirrel.Eq{"status": trip.StatusActive}).
+		Where(squirrel.Eq{colStatus: trip.StatusActive}).
 		Where(squirrel.Expr("COALESCE(last_position_at, started_at) < NOW() - ?::interval", staleAfter)).
 		// trips where position wasn't being updated the longest are first to get pinged
 		OrderBy("COALESCE(last_position_at, started_at) ASC", "id ASC").

@@ -21,9 +21,10 @@ var (
 )
 
 type mocks struct {
-	repo    *MocktripRepository
-	tx      *MocktxManager
-	counter *MocktripCounter
+	repo      *MocktripRepository
+	tx        *MocktxManager
+	counter   *MocktripCounter
+	publisher *MockeventPublisher
 }
 
 // setup returns the usecase under test and its mocks. The clock always
@@ -33,13 +34,14 @@ func setup(t *testing.T) (*finish.Usecase, mocks) {
 
 	ctrl := gomock.NewController(t)
 	m := mocks{
-		repo:    NewMocktripRepository(ctrl),
-		tx:      NewMocktxManager(ctrl),
-		counter: NewMocktripCounter(ctrl),
+		repo:      NewMocktripRepository(ctrl),
+		tx:        NewMocktxManager(ctrl),
+		counter:   NewMocktripCounter(ctrl),
+		publisher: NewMockeventPublisher(ctrl),
 	}
 	now := func() time.Time { return fixed }
 
-	return finish.New(m.repo, m.tx, m.counter, slog.New(slog.DiscardHandler), now), m
+	return finish.New(m.repo, m.tx, m.counter, m.publisher, slog.New(slog.DiscardHandler), now), m
 }
 
 // runInTx makes the tx mock behave like the real manager: it runs the
@@ -76,6 +78,7 @@ func TestExecuteFinishesActiveTrip(t *testing.T) {
 
 	m.runInTx()
 	m.counter.EXPECT().Inc(gomock.Any())
+	m.publisher.EXPECT().PublishTripCompleted(gomock.Any(), gomock.Any()).Return(nil)
 	m.repo.EXPECT().Fetch(gomock.Any(), tr.ID).Return(tr, nil)
 	m.repo.EXPECT().Finish(gomock.Any(), gomock.Any()).
 		DoAndReturn(func(_ context.Context, saved trip.Trip) error {
@@ -97,6 +100,26 @@ func TestExecuteFinishesActiveTrip(t *testing.T) {
 	}
 	if got.Status != trip.StatusCompleted || got.FinishedAt == nil || !got.FinishedAt.Equal(fixed) {
 		t.Errorf("got status %q, finishedAt %v; want completed at %v", got.Status, got.FinishedAt, fixed)
+	}
+}
+
+func TestExecuteReturnsTripWhenPublishFails(t *testing.T) {
+	uc, m := setup(t)
+	tr := activeTrip(t)
+
+	m.runInTx()
+	m.counter.EXPECT().Inc(gomock.Any())
+	m.publisher.EXPECT().PublishTripCompleted(gomock.Any(), gomock.Any()).Return(errors.New("broker down"))
+	m.repo.EXPECT().Fetch(gomock.Any(), tr.ID).Return(tr, nil)
+	m.repo.EXPECT().Finish(gomock.Any(), gomock.Any()).Return(nil)
+	m.repo.EXPECT().AddStatusHistory(gomock.Any(), gomock.Any()).Return(nil)
+
+	got, err := uc.Execute(context.Background(), tr.ID)
+	if err != nil {
+		t.Fatalf("publish failure must not fail finish: got %v", err)
+	}
+	if got == nil || got.Status != trip.StatusCompleted {
+		t.Fatalf("expected completed trip, got %+v", got)
 	}
 }
 

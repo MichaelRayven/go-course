@@ -42,7 +42,7 @@ type Scanner struct {
 	ticker     Ticker
 	logger     *slog.Logger
 	tracer     trace.Tracer
-	now        func() time.Time
+	now        func() time.Time //nolint:unused // reserved for clock injection in tests
 
 	inProgress atomic.Bool
 	cancel     context.CancelFunc

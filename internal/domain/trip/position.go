@@ -14,22 +14,13 @@ type Position struct {
 	CreatedAt   time.Time
 }
 
-func NewPosition(tripID uuid.UUID, coords Coordinates, recordedAt time.Time, createdAt time.Time) (*Position, error) {
+func NewPosition(tripID uuid.UUID, coords Coordinates, recordedAt, createdAt time.Time) (*Position, error) {
 	if tripID == uuid.Nil {
 		return nil, &ValidationError{Field: "TripID", Reason: reasonEmpty}
 	}
 
-	if coords.Latitude < -90 || coords.Latitude > 90 {
-		return nil, &ValidationError{
-			Field:  "Coordinates.Latitude",
-			Reason: "must be between -90 and 90 degrees",
-		}
-	}
-	if coords.Longitude < -180 || coords.Longitude > 180 {
-		return nil, &ValidationError{
-			Field:  "Coordinates.Longitude",
-			Reason: "must be between -180 and 180 degrees",
-		}
+	if err := validateCoordinates("Coordinates", coords); err != nil {
+		return nil, err
 	}
 	if recordedAt.IsZero() {
 		return nil, &ValidationError{
